@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.anthony.church-data-backup</string>
+
+  <!-- Node is installed via nvm and is not on launchd's PATH, so it must be
+       resolved dynamically at run time. Same approach as
+       com.family.budget.cloud-backup. gcloud is added for the Firestore token. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>NVM_BIN="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"; export PATH="$NVM_BIN:$HOME/google-cloud-sdk/bin:/usr/bin:/bin:/usr/sbin:/sbin"; exec node scripts/backup.mjs</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/anthony/Projects/church-data-backup</string>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/Users/anthony/Library/Logs/church-data-backup/backup.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/anthony/Library/Logs/church-data-backup/backup.log</string>
+</dict>
+</plist>

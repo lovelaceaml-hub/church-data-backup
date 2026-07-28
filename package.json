@@ -1,0 +1,16 @@
+{
+  "name": "church-data-backup",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Nightly encrypted backups of the church app databases and the shared Supabase project, with a rehearsed restore.",
+  "scripts": {
+    "backup": "node scripts/backup.mjs",
+    "backup:dry": "node scripts/backup.mjs --dry-run",
+    "verify": "node scripts/verify.mjs",
+    "restore": "node scripts/restore.mjs"
+  },
+  "dependencies": {
+    "postgres": "^3.4.9"
+  }
+}

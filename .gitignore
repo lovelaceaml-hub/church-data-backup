@@ -1,0 +1,13 @@
+# Never let a backup, a dump, or a credential near this repository.
+# Backups live in ~/Backups/church-data (mode 0700) and in Google Drive, never here.
+*.enc
+*.json.enc
+*.sql
+*.dump
+*.db
+backups/
+data/
+.env
+.env.*
+node_modules/
+.DS_Store

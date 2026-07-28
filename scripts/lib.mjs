@@ -1,0 +1,204 @@
+/**
+ * Shared plumbing for the church data backups.
+ *
+ * The encryption, rotation and file-permission behaviour here is copied
+ * deliberately from "Family budget/scripts/backup.mjs", which has been running
+ * nightly since July 16 2026. Where this file differs, the difference is a
+ * fix, not a preference:
+ *
+ *   - it writes a heartbeat (the budget job does not, which is why its silent
+ *     failure on July 23 2026 went unnoticed for four days), and
+ *   - it copies the finished file off the Mac.
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const HOME = os.homedir();
+export const BACKUP_DIR = process.env.CHURCH_BACKUP_DIR ?? path.join(HOME, "Backups", "church-data");
+/** The Drive sync root — if this is missing, Drive is not mounted or signed in. */
+export const OFFSITE_ROOT = process.env.CHURCH_BACKUP_OFFSITE_ROOT ?? path.join(HOME, "Google Drive", "My Drive");
+export const OFFSITE_DIR =
+  process.env.CHURCH_BACKUP_OFFSITE ?? path.join(OFFSITE_ROOT, "Backups", "church-data");
+export const HEARTBEAT = path.join(HOME, "Automation", "heartbeats.jsonl");
+export const JOB = "church-data-backup";
+
+export const KEEP_DAILY = 14;
+export const KEEP_WEEKLY = 8;
+
+/** The passphrase env var name. Named, so it never lands on a command line. */
+const PASS_ENV = "CHURCH_BACKUP_PASSPHRASE";
+
+// ---------------------------------------------------------------- credentials
+
+/** Read one secret from the macOS Keychain. Returns "" when absent. */
+export function keychain(service) {
+  try {
+    return execFileSync("/usr/bin/security", ["find-generic-password", "-s", service, "-w"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The backup passphrase. Generated once and stored in the Keychain on first
+ * run, because a backup nobody can decrypt is not a backup — and a passphrase
+ * we invent per-run would make every previous file unreadable.
+ */
+export function passphrase() {
+  const fromEnv = process.env.BACKUP_PASSPHRASE?.trim();
+  if (fromEnv) return fromEnv;
+
+  const existing = keychain("church-backup-passphrase");
+  if (existing) return existing;
+
+  const generated = execFileSync("/usr/bin/openssl", ["rand", "-base64", "32"], {
+    encoding: "utf8",
+  }).trim();
+  execFileSync(
+    "/usr/bin/security",
+    ["add-generic-password", "-U", "-a", os.userInfo().username, "-s", "church-backup-passphrase", "-w", generated],
+    { stdio: ["ignore", "ignore", "ignore"] }
+  );
+  console.log(
+    "A new backup passphrase was generated and saved to your Keychain as\n" +
+      '  "church-backup-passphrase"\n' +
+      "IMPORTANT: copy it into your password manager. Backups in Google Drive are\n" +
+      "useless without it if this Mac is ever lost. Reveal it with:\n" +
+      "  security find-generic-password -s church-backup-passphrase -w"
+  );
+  return generated;
+}
+
+// ---------------------------------------------------------------- encryption
+
+/**
+ * Encrypt a Buffer straight to disk. The plaintext only ever exists in memory
+ * and in the pipe to openssl — it is never written unencrypted, not even to a
+ * temp file. Write is atomic: encrypt to .tmp, chmod, then rename.
+ */
+export function encryptTo(finalPath, plaintext, pass) {
+  const tempPath = `${finalPath}.tmp`;
+  const result = spawnSync(
+    "/usr/bin/openssl",
+    ["enc", "-aes-256-cbc", "-pbkdf2", "-md", "sha256", "-salt", "-pass", `env:${PASS_ENV}`, "-out", tempPath],
+    {
+      input: plaintext,
+      env: { ...process.env, [PASS_ENV]: pass },
+      stdio: ["pipe", "ignore", "pipe"],
+    }
+  );
+  if (result.status !== 0) {
+    fs.rmSync(tempPath, { force: true });
+    throw new Error(`OpenSSL could not encrypt ${path.basename(finalPath)}`);
+  }
+  fs.chmodSync(tempPath, 0o600);
+  fs.renameSync(tempPath, finalPath);
+}
+
+/** Decrypt a .enc file back to a Buffer. Used by verify and restore. */
+export function decryptFrom(inputPath, pass) {
+  if (!inputPath.endsWith(".enc")) return fs.readFileSync(inputPath);
+  const result = spawnSync(
+    "/usr/bin/openssl",
+    ["enc", "-d", "-aes-256-cbc", "-pbkdf2", "-md", "sha256", "-pass", `env:${PASS_ENV}`, "-in", inputPath],
+    { env: { ...process.env, [PASS_ENV]: pass }, stdio: ["ignore", "pipe", "pipe"], maxBuffer: 512 * 1024 * 1024 }
+  );
+  if (result.status !== 0) {
+    throw new Error(
+      `Could not decrypt ${path.basename(inputPath)} — wrong passphrase, or the file is damaged.`
+    );
+  }
+  return result.stdout;
+}
+
+// ------------------------------------------------------------------ locations
+
+export function ensureBackupDir() {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+  // mkdir's mode is masked by umask and is a no-op when the directory already
+  // exists, so this chmod is the line that actually enforces 0700.
+  fs.chmodSync(BACKUP_DIR, 0o700);
+  return BACKUP_DIR;
+}
+
+/**
+ * Copy the finished encrypted file to Google Drive. Only ever .enc files leave
+ * the Mac. Returns a short status string for the report rather than throwing —
+ * a Drive that is signed out must not cost us the local backup.
+ */
+export function copyOffsite(filePath) {
+  try {
+    // Check the Drive sync root, not the target folder — the target is ours to
+    // create. Guarding on the target meant the very first run always skipped.
+    if (!fs.existsSync(OFFSITE_ROOT)) return "offsite skipped (Google Drive not signed in)";
+    fs.mkdirSync(OFFSITE_DIR, { recursive: true });
+    const target = path.join(OFFSITE_DIR, path.basename(filePath));
+    fs.copyFileSync(filePath, target);
+    return "offsite copied";
+  } catch (e) {
+    return `offsite FAILED (${e.code ?? e.name})`;
+  }
+}
+
+// ------------------------------------------------------------------- rotation
+
+export function isoWeek(date) {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const day = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+/**
+ * Keep the newest `keep` backups of ONE source, delete older ones.
+ *
+ * Rotation is deliberately per source. Files are named
+ * `daily-<date>-<source>.json.enc`, so a single global "keep 14" would delete
+ * five sources' history every night to make room for the sixth. Each source
+ * keeps its own 14 dailies independently, which also means a source that fails
+ * for a week cannot age out anybody else's backups.
+ *
+ * Filenames are zero-padded, so a lexical sort is a chronological sort.
+ * Anything not matching the pattern — a hand-made snapshot — is never touched.
+ */
+export function rotate(dir, prefix, source, keep) {
+  const suffix = `-${source}.json.enc`;
+  const files = fs
+    .readdirSync(dir)
+    .filter((name) => name.startsWith(prefix) && name.endsWith(suffix))
+    .sort()
+    .reverse();
+  const doomed = files.slice(keep);
+  for (const name of doomed) fs.unlinkSync(path.join(dir, name));
+  return { kept: Math.min(files.length, keep), deleted: doomed.length };
+}
+
+// ------------------------------------------------------------------ heartbeat
+
+/**
+ * One line in the shared ledger. Watchman reads this and speaks up if the job
+ * stops reporting or reports a failure, which is the whole point of writing it.
+ */
+export function heartbeat(ok, detail) {
+  try {
+    fs.mkdirSync(path.dirname(HEARTBEAT), { recursive: true });
+    fs.appendFileSync(
+      HEARTBEAT,
+      `${JSON.stringify({
+        job: JOB,
+        ts: new Date().toISOString(),
+        ok,
+        detail: String(detail).slice(0, 400),
+      })}\n`
+    );
+  } catch {
+    /* never let bookkeeping break the backup */
+  }
+}
