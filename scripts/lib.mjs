@@ -160,16 +160,17 @@ export function isoWeek(date) {
  * Keep the newest `keep` backups of ONE source, delete older ones.
  *
  * Rotation is deliberately per source. Files are named
- * `daily-<date>-<source>.json.enc`, so a single global "keep 14" would delete
- * five sources' history every night to make room for the sixth. Each source
- * keeps its own 14 dailies independently, which also means a source that fails
- * for a week cannot age out anybody else's backups.
+ * `daily-<date>-<source>.json.enc` (or `.sqlite.enc` for a raw-file source),
+ * so a single global "keep 14" would delete five sources' history every night
+ * to make room for the sixth. Each source keeps its own 14 dailies
+ * independently, which also means a source that fails for a week cannot age
+ * out anybody else's backups.
  *
  * Filenames are zero-padded, so a lexical sort is a chronological sort.
  * Anything not matching the pattern — a hand-made snapshot — is never touched.
  */
-export function rotate(dir, prefix, source, keep) {
-  const suffix = `-${source}.json.enc`;
+export function rotate(dir, prefix, source, keep, ext = ".json.enc") {
+  const suffix = `-${source}${ext}`;
   const files = fs
     .readdirSync(dir)
     .filter((name) => name.startsWith(prefix) && name.endsWith(suffix))

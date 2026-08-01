@@ -16,7 +16,7 @@ Google Drive, with a restore that has actually been tested.
 
 ## Status
 
-**Live.** Four of six databases backed up nightly and restore-tested. Two Supabase databases are
+**Live.** Five of seven databases backed up nightly and restore-tested. Two Supabase databases are
 waiting on a connection string — [Setup Guide step 2](docs/SETUP-GUIDE.md).
 
 | Database | Backed up | Restore rehearsed |
@@ -25,6 +25,7 @@ waiting on a connection string — [Setup Guide step 2](docs/SETUP-GUIDE.md).
 | Morning Prayer | Yes — 358 documents | Covered by the same code path |
 | Study Rooms | Yes — 99 documents | Covered by the same code path |
 | Exhibition Tours | Yes — 10 documents | Yes — 10/10, byte-identical |
+| Personal Plaud (transcripts, to-dos, memories) | Yes — 2,138 rows, 23 tables | Yes — byte-identical, integrity-checked |
 | Bible Study Tracker · Academy Quiz · Family Budget | **Awaiting connection string** | Not yet |
 | Preaching Partner | **Awaiting connection string** | Not yet |
 

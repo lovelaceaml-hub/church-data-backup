@@ -1,7 +1,8 @@
 # Setup Guide — Church Data Backup
 
 **Most of this is already done.** The backup is installed, running nightly at 3:30 AM, and has
-already protected your four Firebase church apps. Two steps are left, and both need you.
+already protected your four Firebase church apps and Personal Plaud. Two steps are left, and both
+need you.
 
 ---
 
@@ -25,8 +26,8 @@ whole point is that it survives the Mac.
 
 ## Step 2 — Connect the two Supabase databases
 
-Four of your six databases are backed up already. The two Supabase ones are not, because they need
-a password only you can fetch. Until this is done the backup reports *"2 awaiting setup"* and
+Five of your seven databases are backed up already. The two Supabase ones are not, because they
+need a password only you can fetch. Until this is done the backup reports *"2 awaiting setup"* and
 carries on — it is not broken, just incomplete.
 
 > Why not use the password already on this Mac? There is one, but it belongs to a limited
@@ -66,7 +67,7 @@ Paste the connection string at the prompt and press Return. It asks twice to con
 cd ~/Projects/church-data-backup && npm run backup:dry
 ```
 
-All six lines should say `ok`. If one says the string is "the direct db.* host", you copied the
+All seven lines should say `ok`. If one says the string is "the direct db.* host", you copied the
 wrong one — go back and pick **Session pooler**.
 
 ---

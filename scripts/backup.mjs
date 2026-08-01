@@ -16,6 +16,7 @@
  *   - Nothing unencrypted is ever written to disk.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   BACKUP_DIR,
@@ -32,6 +33,7 @@ import {
 } from "./lib.mjs";
 import { accessToken, dumpFirestore } from "./firestore.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
+import { dumpSqlite } from "./sqlite.mjs";
 
 const DRY_RUN = process.argv.includes("--dry-run");
 
@@ -59,6 +61,19 @@ const SUPABASE_DBS = [
     ref: "cvuwdlmlukepwfffpgdu",
     app: "Preaching Partner",
     keychainService: "church-backup-db-url-preaching",
+  },
+];
+
+/**
+ * SQLite sources back up the FILE, not rows-as-JSON — see scripts/sqlite.mjs.
+ * `path` is resolved fresh from HOME every run rather than hardcoded, so this
+ * still works if the Mac is ever set up under a different username.
+ */
+const SQLITE_DBS = [
+  {
+    name: "personal-plaud",
+    app: "Personal Plaud (transcripts, to-dos, memories)",
+    path: path.join(os.homedir(), "Projects", "personal-plaud", "data", "personal-plaud.db"),
   },
 ];
 
@@ -171,6 +186,34 @@ async function backupSupabase(pass, date) {
   }
 }
 
+// ---------------------------------------------------------------------- SQLite
+
+async function backupSqlite(pass, date) {
+  for (const { name, app, path: dbPath } of SQLITE_DBS) {
+    if (!fs.existsSync(dbPath)) {
+      record(name, "fail", `database file not found at ${dbPath}`);
+      continue;
+    }
+    try {
+      const { buffer, integrityOk, tables, rows } = dumpSqlite(dbPath);
+      const summary = `${Object.keys(tables).length} tables, ${rows} rows` + (integrityOk ? "" : ", INTEGRITY CHECK FAILED");
+
+      if (DRY_RUN) {
+        record(name, integrityOk ? "ok" : "fail", `${summary} (dry run)`);
+        continue;
+      }
+      // Saved even when the integrity check fails: a corrupt live database
+      // may still be partially recoverable, and this is the only copy. The
+      // record below still reports "fail" so the alarm fires either way.
+      const file = path.join(BACKUP_DIR, `daily-${date}-${name}.sqlite.enc`);
+      encryptTo(file, buffer, pass);
+      record(name, integrityOk ? "ok" : "fail", `${summary} → ${path.basename(file)}, ${copyOffsite(file)}`);
+    } catch (e) {
+      record(name, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
+    }
+  }
+}
+
 // ------------------------------------------------------------------------ main
 
 const now = new Date();
@@ -183,6 +226,7 @@ if (!DRY_RUN) ensureBackupDir();
 
 await backupFirestore(pass, date);
 await backupSupabase(pass, date);
+await backupSqlite(pass, date);
 
 if (!DRY_RUN) {
   // Sunday's set is promoted to the weekly keep-list before rotation runs.
@@ -199,6 +243,10 @@ if (!DRY_RUN) {
   for (const source of [...FIRESTORE_PROJECTS.map((f) => f.project), ...SUPABASE_DBS.map((d) => d.name)]) {
     deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY).deleted;
     deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY).deleted;
+  }
+  for (const source of SQLITE_DBS.map((d) => d.name)) {
+    deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, ".sqlite.enc").deleted;
+    deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, ".sqlite.enc").deleted;
   }
   if (deleted) console.log(`\nRotated out ${deleted} expired backup file(s).`);
 }

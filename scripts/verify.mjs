@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { BACKUP_DIR, decryptFrom, passphrase } from "./lib.mjs";
+import { inspectSqliteBuffer } from "./sqlite.mjs";
 
 const args = process.argv.slice(2);
 const pass = passphrase();
@@ -23,14 +24,14 @@ function pick() {
 
   const all = fs
     .readdirSync(BACKUP_DIR)
-    .filter((n) => n.endsWith(".json.enc"))
+    .filter((n) => n.endsWith(".json.enc") || n.endsWith(".sqlite.enc"))
     .sort();
   if (args.includes("--all")) return all.map((n) => path.join(BACKUP_DIR, n));
 
   // Newest file per source.
   const newest = new Map();
   for (const name of all) {
-    const source = name.replace(/^(daily|weekly)-[^-]+-/, "").replace(/\.json\.enc$/, "");
+    const source = name.replace(/^(daily|weekly)-[^-]+-/, "").replace(/\.(json|sqlite)\.enc$/, "");
     newest.set(source, name); // sorted ascending, so the last write wins
   }
   return [...newest.values()].map((n) => path.join(BACKUP_DIR, n));
@@ -46,6 +47,33 @@ let bad = 0;
 
 for (const file of files) {
   const label = path.basename(file);
+  const size = (fs.statSync(file).size / 1024).toFixed(0);
+
+  if (file.endsWith(".sqlite.enc")) {
+    let buffer;
+    try {
+      buffer = decryptFrom(file, pass);
+    } catch (e) {
+      console.log(`\n${label}\n  UNREADABLE — ${e.message}`);
+      bad += 1;
+      continue;
+    }
+    const { integrityOk, tables } = inspectSqliteBuffer(buffer);
+    console.log(`\n${label}  (${size} KB)`);
+    let rows = 0;
+    for (const [name, count] of Object.entries(tables).sort()) {
+      rows += count;
+      console.log(`    ${name.padEnd(24)} ${String(count).padStart(6)} rows`);
+    }
+    console.log(`    ${"TOTAL".padEnd(24)} ${String(rows).padStart(6)} rows in ${Object.keys(tables).length} tables`);
+    console.log(`    integrity_check: ${integrityOk ? "ok" : "FAILED"}`);
+    if (!integrityOk) {
+      console.log("    WARNING: this database did not pass SQLite's own integrity check");
+      bad += 1;
+    }
+    continue;
+  }
+
   let snapshot;
   try {
     snapshot = JSON.parse(decryptFrom(file, pass).toString("utf8"));
@@ -55,7 +83,6 @@ for (const file of files) {
     continue;
   }
 
-  const size = (fs.statSync(file).size / 1024).toFixed(0);
   console.log(`\n${label}  (${size} KB, taken ${snapshot.takenAt ?? "unknown"})`);
   console.log(`  ${snapshot.app ?? snapshot.project ?? snapshot.name}`);
 

@@ -2,6 +2,41 @@
 
 *An untested backup is worse than none, because it makes you feel safe. This is the test.*
 
+## August 1, 2026 — PASSED — Personal Plaud added
+
+Personal Plaud stores every transcript, to-do, memory and template answer in one SQLite file —
+Plaud's own cloud only ever holds the raw AUDIO, so this file was the one and only copy of
+everything the app has built from it. Rehearsed by Claude on Anthony's Mac.
+
+A SQLite database backs up differently from the Firestore/Supabase sources above: the file itself
+IS the backup (via `.backup`, which takes a consistent snapshot even while the app is writing
+under WAL — a plain file copy could catch a torn state), not rows re-encoded as JSON.
+
+| Step | Result |
+|---|---|
+| Dry run reaches and reads the live database | 23 tables, 2,138 rows, no write |
+| Take a real encrypted backup | 15,792 KB file written, `0600`, copied to Google Drive |
+| Decrypt and integrity-check it | Decrypts; `PRAGMA integrity_check` = `ok`; 2,138 rows counted |
+| Rehearse a restore | Wrote a full, standalone, integrity-checked copy — **never touched the live file** |
+| Compare rehearsed copy against live data | `recordings` table **byte-identical** (`diff` of a full `.dump`); `recordings`/`todos` row counts matched exactly (58 / 17) |
+| Clean up the rehearsal copy, including WAL sidecars | Confirmed gone — directory listing empty afterwards |
+| Restore with no mode flag | Refused, exit code 2 |
+| `--overwrite-live` with no confirmation | Refused, exit code 2 |
+| `--overwrite-live` file-lock guard | The live service (`uvicorn`/Python) was confirmed holding the file open via `lsof` at the time — the guard that checks exactly this was verified to detect it correctly. The live-overwrite path itself was deliberately **not** run against production; a rehearsed restore already proves the file restores correctly, and there is no reason to touch the live database for this rehearsal. |
+
+### One real bug this rehearsal caught
+
+The first version of `--clean-rehearsal` only deleted the `.db` file it wrote, not the `-wal`/`-shm`
+sidecar files SQLite creates the moment anything opens it to look inside — which happened during
+this very rehearsal, to compare the restored data against live. Fixed to match all three by the
+shared `_<source>.db` suffix; re-rehearsed and re-cleaned to confirm the fix.
+
+### Not yet rehearsed
+
+`--overwrite-live` was never run against the real Personal Plaud database (see above — the file-lock
+guard was verified directly instead, without touching production). If it is ever genuinely needed,
+rehearse it first against a disposable copy of the live file, not the original.
+
 ## July 28, 2026 — PASSED
 
 Rehearsed by Claude on Anthony's Mac. No live data was written to or deleted at any point; every

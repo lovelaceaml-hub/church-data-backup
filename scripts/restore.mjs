@@ -9,17 +9,27 @@
  *     same project. Cannot touch live collections. Prints counts to compare.
  *     Clean up afterwards with --clean-rehearsal.
  *
+ *   node scripts/restore.mjs <file.sqlite.enc> --rehearse
+ *     Decrypts to a standalone file in the backup directory. Never touches
+ *     the live database. Open it yourself with `sqlite3 <path>`.
+ *
  * REAL RESTORE (destructive, requires a deliberate incantation):
  *   CONFIRM_RESTORE=OVERWRITE_LIVE_DATA node scripts/restore.mjs <file> --overwrite-live
  *
  * The confirmation variable is not a formality. Without it this script will not
- * write to a live collection or table under any combination of flags.
+ * write to a live collection, table, or SQLite file under any combination of
+ * flags. For a SQLite source it also refuses outright if the live file is
+ * currently open by a running process (the app must be stopped first), and it
+ * saves the file it is about to replace beside itself before writing.
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { decryptFrom, passphrase } from "./lib.mjs";
+import { BACKUP_DIR, decryptFrom, passphrase } from "./lib.mjs";
 import { accessToken } from "./firestore.mjs";
 import { connect, hostStyle } from "./supabase.mjs";
+import { inspectSqliteBuffer } from "./sqlite.mjs";
 
 const CONFIRM = "OVERWRITE_LIVE_DATA";
 const args = process.argv.slice(2);
@@ -51,7 +61,9 @@ if (overwrite && process.env.CONFIRM_RESTORE !== CONFIRM) {
   );
 }
 
-const snapshot = JSON.parse(decryptFrom(file, passphrase()).toString("utf8"));
+// A .sqlite.enc file is not JSON — it is the database file itself, decrypted
+// and inspected inside restoreSqlite() below instead.
+const snapshot = file.endsWith(".sqlite.enc") ? null : JSON.parse(decryptFrom(file, passphrase()).toString("utf8"));
 const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
 const PREFIX = `rehearsal_${stamp}_`;
 
@@ -218,5 +230,108 @@ async function restorePostgres() {
   }
 }
 
-const ok = snapshot.kind === "firestore" ? await restoreFirestore() : await restorePostgres();
+// ----------------------------------------------------------------------- SQLite
+
+/**
+ * Where each SQLite source's LIVE file lives, and the launchd job that must
+ * be stopped before it is safe to overwrite. Kept explicit here rather than
+ * derived from the backup filename — a restore script should never guess a
+ * destructive target path.
+ */
+const SQLITE_TARGETS = {
+  "personal-plaud": {
+    livePath: path.join(os.homedir(), "Projects", "personal-plaud", "data", "personal-plaud.db"),
+    launchdLabel: "com.anthony.personal-plaud",
+  },
+};
+
+/**
+ * Match by known suffix, not by stripping a "daily-<date>-" prefix — the
+ * date itself contains dashes (2026-08-01, or 2026-W31 for a weekly), so
+ * parsing from the front is ambiguous. The set of real sources is small and
+ * known (SQLITE_TARGETS), so matching from the back is unambiguous.
+ */
+function sourceFromFilename(file) {
+  const base = path.basename(file).replace(/\.sqlite\.enc$/, "");
+  return Object.keys(SQLITE_TARGETS).find((key) => base.endsWith(`-${key}`)) ?? null;
+}
+
+/** Best-effort: is some process holding the file open right now? */
+function isFileOpen(filePath) {
+  try {
+    const out = execFileSync("/usr/sbin/lsof", [filePath], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    return out.trim().length > 0;
+  } catch {
+    return false; // lsof exits non-zero when nothing has it open — that's the good case
+  }
+}
+
+async function restoreSqlite(file) {
+  const source = sourceFromFilename(file);
+  const target = SQLITE_TARGETS[source];
+  if (!target) die(`Unknown SQLite source "${source}" — add it to SQLITE_TARGETS in this script first.`);
+
+  const buffer = decryptFrom(file, passphrase());
+  const { integrityOk, tables } = inspectSqliteBuffer(buffer);
+  const rows = Object.values(tables).reduce((a, b) => a + b, 0);
+  console.log(`${path.basename(file)}: ${Object.keys(tables).length} tables, ${rows} rows, integrity_check: ${integrityOk ? "ok" : "FAILED"}`);
+  if (!integrityOk) die("Refusing to restore a backup that failed its own integrity check.");
+
+  if (clean) {
+    // Also catches -wal/-shm sidecars left behind if the rehearsal file was
+    // ever opened directly (e.g. `sqlite3 <path>` to look at it by hand).
+    const scratch = fs
+      .readdirSync(BACKUP_DIR)
+      .filter((n) => n.startsWith(`rehearsal_`) && n.includes(`_${source}.db`));
+    for (const n of scratch) fs.unlinkSync(path.join(BACKUP_DIR, n));
+    console.log(`Cleaned ${scratch.length} rehearsal file(s).`);
+    return true;
+  }
+
+  if (rehearse) {
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const scratchPath = path.join(BACKUP_DIR, `rehearsal_${stamp}_${source}.db`);
+    fs.writeFileSync(scratchPath, buffer);
+    fs.chmodSync(scratchPath, 0o600);
+    console.log(`\nMATCH — wrote a full, integrity-checked copy to:\n  ${scratchPath}`);
+    console.log(`This file was never near the live database. Open it with:\n  sqlite3 "${scratchPath}"`);
+    console.log(`\nClean up with:\n  node scripts/restore.mjs ${path.basename(file)} --clean-rehearsal`);
+    return true;
+  }
+
+  // --overwrite-live from here down.
+  if (isFileOpen(target.livePath)) {
+    die(
+      `Refusing to overwrite ${target.livePath} — it is currently open by a running process.\n` +
+        `Stop the service first:\n  launchctl bootout gui/$(id -u)/${target.launchdLabel}\n` +
+        `Then re-run this restore, and reload the service afterwards:\n` +
+        `  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/${target.launchdLabel}.plist`
+    );
+  }
+  if (fs.existsSync(target.livePath)) {
+    const safety = `${target.livePath}.before-restore-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    fs.copyFileSync(target.livePath, safety);
+    console.log(`Saved the current live file to:\n  ${safety}`);
+  }
+  const tmpTarget = `${target.livePath}.tmp-restore`;
+  fs.writeFileSync(tmpTarget, buffer);
+  fs.chmodSync(tmpTarget, 0o600);
+  // WAL/SHM sidecars from the OLD file must not linger next to the new one —
+  // they reference page mappings for a database that no longer exists there.
+  fs.rmSync(`${target.livePath}-wal`, { force: true });
+  fs.rmSync(`${target.livePath}-shm`, { force: true });
+  fs.renameSync(tmpTarget, target.livePath);
+  const finalCheck = inspectSqliteBuffer(fs.readFileSync(target.livePath));
+  console.log(
+    `\n${finalCheck.integrityOk ? "MATCH" : "MISMATCH"} — restored ${Object.values(finalCheck.tables).reduce((a, b) => a + b, 0)} rows to ${target.livePath}`
+  );
+  console.log(`\nRestart the service:\n  launchctl kickstart -k gui/$(id -u)/${target.launchdLabel}`);
+  return finalCheck.integrityOk;
+}
+
+const ok = file.endsWith(".sqlite.enc")
+  ? await restoreSqlite(file)
+  : snapshot.kind === "firestore"
+    ? await restoreFirestore()
+    : await restorePostgres();
 process.exit(ok === false ? 1 : 0);
