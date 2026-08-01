@@ -80,3 +80,7 @@ Two deliberate differences, both fixes:
   someone writes nested data, a top-level-only backup would silently stop being complete.
 - **Do not write plaintext to disk, ever.** Encryption happens in the pipe to openssl. There is no
   intermediate unencrypted file, not even a temporary one.
+- **Keep scratch restore table names below Postgres's 63-byte limit.** Long
+  historical schema/table pairs need the stable digest suffix in
+  `rehearsalTableName()`; otherwise Postgres can silently truncate two distinct
+  source names to the same temporary table.

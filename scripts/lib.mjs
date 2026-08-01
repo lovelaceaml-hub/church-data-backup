@@ -11,6 +11,7 @@
  *   - it copies the finished file off the Mac.
  */
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,6 +27,38 @@ export const JOB = "church-data-backup";
 
 export const KEEP_DAILY = 14;
 export const KEEP_WEEKLY = 8;
+
+/**
+ * PostgreSQL identifiers are limited to 63 bytes. Scratch-table names include
+ * both the source schema and table name, so historical protected schemas can
+ * otherwise truncate to the same identifier. Keep the readable beginning and
+ * append a stable digest of the full source identity.
+ */
+export function rehearsalTableName(sourceName) {
+  const readable = sourceName.replace(/\./g, "__");
+  if (Buffer.byteLength(readable, "utf8") <= 63) return readable;
+
+  const suffix = createHash("sha256").update(sourceName).digest("hex").slice(0, 16);
+  let prefix = readable;
+  while (Buffer.byteLength(`${prefix}__${suffix}`, "utf8") > 63) {
+    prefix = prefix.slice(0, -1);
+  }
+  return `${prefix}__${suffix}`;
+}
+
+/**
+ * A snapshot keeps column metadata for every table, including empty ones.
+ * Use it when creating a scratch table: there is no first row to infer from.
+ */
+export function rehearsalColumnNames(sourceName, rows, ddlColumns = []) {
+  if (Array.isArray(rows) && rows.length > 0) return Object.keys(rows[0]);
+  const [schema, table] = sourceName.split(".");
+  return Array.isArray(ddlColumns)
+    ? ddlColumns
+      .filter((column) => column?.table_schema === schema && column?.table_name === table)
+      .map((column) => String(column.column_name))
+    : [];
+}
 
 /** The passphrase env var name. Named, so it never lands on a command line. */
 const PASS_ENV = "CHURCH_BACKUP_PASSPHRASE";

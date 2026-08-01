@@ -2,6 +2,35 @@
 
 *An untested backup is worse than none, because it makes you feel safe. This is the test.*
 
+## August 1, 2026 — PASSED — LV Zion / Preaching Supabase
+
+The first real encrypted backup of the shared LV Zion production database was
+created after its session-pooler connection was saved in the Mac Keychain. No
+connection string, backup content, or encryption material was committed.
+
+| Step | Result |
+|---|---|
+| Take a real encrypted backup | 471 tables and 5,819 rows, with 82 intentionally skipped by policy; copied to Google Drive |
+| Restore rehearsal | 206 non-empty tables restored into `rehearsal_20260801_restore`; every reported row count matched |
+| Empty Study Rooms tables | The targeted repeat recreated and matched all six Rooms tables: five empty tables at 0/0 and `rooms_resource_units` at 12/12 |
+| Clean up | The verified temporary schema was dropped after the comparison |
+| Study Rooms Firebase rollback proof | Fresh 129-document backup restored 129/129 into isolated collections, then all five temporary collections were removed |
+
+### One real bug this rehearsal caught
+
+The original Postgres rehearsal joined a source schema and table name directly.
+Postgres truncates identifiers at 63 bytes, so two long historical backup table
+names collided. The scratch-name helper now retains a readable prefix and adds a
+stable digest of the complete source identity; its regression test proves the
+previously colliding names remain distinct. The real rehearsal was repeated
+after the correction and passed.
+
+The same repeat exposed a second blind spot: an empty table had no first row
+from which the rehearsal could infer its columns, so it was being skipped.
+Restore now uses the backup's captured column metadata for empty tables. The
+six newly created Study Rooms tables were restore-tested with that path and
+the temporary schema was removed after the comparison.
+
 ## August 1, 2026 — PASSED — Personal Plaud added
 
 Personal Plaud stores every transcript, to-do, memory and template answer in one SQLite file —
@@ -90,9 +119,8 @@ This is the argument for rehearsing rather than trusting. The bug was in the cle
 only ever runs during a rehearsal — but the same page-one-only mistake in the *backup* path would
 have produced backups quietly missing everything past the first few hundred documents.
 
-### Not yet rehearsed
+### Still awaiting setup
 
-The two Supabase databases had no connection string at the time of this rehearsal, so their
-backup and restore path is written and unit-exercised but **not yet proven against real data**.
-That rehearsal should be run as soon as Step 2 of the Setup Guide is done, and this page updated.
-Until then, treat the Supabase half as unproven.
+The shared Supabase database (Bible Study Tracker, Academy Quiz, and Family
+Budget) still has no connection string in the Keychain. The LV Zion/Preaching
+Supabase backup and restore path is now proven against real data.

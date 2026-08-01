@@ -26,7 +26,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BACKUP_DIR, decryptFrom, passphrase } from "./lib.mjs";
+import { BACKUP_DIR, decryptFrom, passphrase, rehearsalColumnNames, rehearsalTableName } from "./lib.mjs";
 import { accessToken } from "./firestore.mjs";
 import { connect, hostStyle } from "./supabase.mjs";
 import { inspectSqliteBuffer } from "./sqlite.mjs";
@@ -37,6 +37,8 @@ const file = args.find((a) => !a.startsWith("--"));
 const rehearse = args.includes("--rehearse");
 const overwrite = args.includes("--overwrite-live");
 const clean = args.includes("--clean-rehearsal");
+const onlyTables = args.flatMap((arg, index) => arg === "--only-table" ? [args[index + 1]] : [])
+  .filter((name) => typeof name === "string" && name.length > 0);
 
 function die(msg) {
   console.error(msg);
@@ -59,6 +61,9 @@ if (overwrite && process.env.CONFIRM_RESTORE !== CONFIRM) {
       `A real restore replaces what is there now. If that is genuinely what you\n` +
       `want, re-run with:\n\n  CONFIRM_RESTORE=${CONFIRM} node scripts/restore.mjs ${path.basename(file)} --overwrite-live\n`
   );
+}
+if (overwrite && onlyTables.length) {
+  die("--only-table is rehearsal-only. A live restore must use the complete encrypted snapshot.");
 }
 
 // A .sqlite.enc file is not JSON — it is the database file itself, decrypted
@@ -191,14 +196,23 @@ async function restorePostgres() {
       console.log(`Rehearsing into scratch schema "${schema}" — live tables are untouched.`);
     }
     const report = [];
-    for (const [name, rows] of Object.entries(snapshot.tables)) {
-      if (!Array.isArray(rows) || rows.length === 0) continue;
+    const entries = Object.entries(snapshot.tables);
+    if (onlyTables.length) {
+      const available = new Set(entries.map(([name]) => name));
+      const missing = onlyTables.filter((name) => !available.has(name));
+      if (missing.length) die(`Requested table is not in this backup: ${missing.join(", ")}`);
+    }
+    for (const [name, rows] of entries) {
+      if (onlyTables.length && !onlyTables.includes(name)) continue;
+      if (!Array.isArray(rows)) {
+        throw new Error(`Cannot restore ${name}: the backup recorded a read error instead of table rows.`);
+      }
       const [srcSchema, table] = name.split(".");
-      const target = rehearse ? `${srcSchema}__${table}` : table;
+      const target = rehearse ? rehearsalTableName(name) : table;
       if (rehearse) {
         // Shape inferred from the snapshot itself, so a rehearsal needs no DDL
         // from the repo — which matters, because the repo's DDL is incomplete.
-        const cols = Object.keys(rows[0]);
+        const cols = rehearsalColumnNames(name, rows, snapshot.ddl?.columns);
         await sql.unsafe(
           `create table if not exists "${schema}"."${target}" (${cols.map((c) => `"${c}" jsonb`).join(", ")})`
         );

@@ -1,8 +1,8 @@
 # Setup Guide — Church Data Backup
 
 **Most of this is already done.** The backup is installed, running nightly at 3:30 AM, and has
-already protected your four Firebase church apps and Personal Plaud. Two steps are left, and both
-need you.
+already protected your four Firebase church apps, Personal Plaud, and the LV
+Zion/Preaching database. One setup step remains: the shared Supabase database.
 
 ---
 
@@ -24,11 +24,13 @@ whole point is that it survives the Mac.
 
 ---
 
-## Step 2 — Connect the two Supabase databases
+## Step 2 — Connect the remaining shared Supabase database
 
-Five of your seven databases are backed up already. The two Supabase ones are not, because they
-need a password only you can fetch. Until this is done the backup reports *"2 awaiting setup"* and
-carries on — it is not broken, just incomplete.
+Six of your seven databases are backed up already. The LV Zion/Preaching
+connection was configured and restore-tested on August 1, 2026. The shared
+Supabase database still needs a password only you can fetch. Until this is done
+the backup reports *"1 awaiting setup"* and carries on — it is not broken, just
+incomplete.
 
 > Why not use the password already on this Mac? There is one, but it belongs to a limited
 > `family_budget_app` account that cannot see the Academy Quiz or the login tables. Backing up
@@ -37,7 +39,6 @@ carries on — it is not broken, just incomplete.
 ### For each of the two projects
 
 **Project A — the shared database** (Bible Study Tracker + Academy Quiz + Family Budget)
-**Project B — the Preaching Partner database**
 
 1. Go to **supabase.com** and open the project.
 2. Click the **Connect** button at the top (or *Project Settings → Database*).
@@ -54,11 +55,6 @@ Project A (shared):
 security add-generic-password -U -a "$USER" -s church-backup-db-url-shared -w
 ```
 
-Project B (Preaching Partner):
-```bash
-security add-generic-password -U -a "$USER" -s church-backup-db-url-preaching -w
-```
-
 Paste the connection string at the prompt and press Return. It asks twice to confirm.
 
 ### Then check it worked
@@ -67,8 +63,9 @@ Paste the connection string at the prompt and press Return. It asks twice to con
 cd ~/Projects/church-data-backup && npm run backup:dry
 ```
 
-All seven lines should say `ok`. If one says the string is "the direct db.* host", you copied the
-wrong one — go back and pick **Session pooler**.
+All seven lines should say `ok`. Until the shared database is connected, its
+line will say `awaiting setup`. If one says the string is "the direct db.*
+host", you copied the wrong one — go back and pick **Session pooler**.
 
 ---
 
