@@ -18,8 +18,20 @@ import path from "node:path";
 
 export const HOME = os.homedir();
 export const BACKUP_DIR = process.env.CHURCH_BACKUP_DIR ?? path.join(HOME, "Backups", "church-data");
+const STORAGE_CONFIG = process.env.ANTHONY_STORAGE_CONFIG ?? path.join(HOME, "Projects", "docs", "STORAGE-PATHS.json");
+function storagePath(name, fallback) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(STORAGE_CONFIG, "utf8"));
+    return parsed?.[name] || fallback;
+  } catch {
+    return fallback;
+  }
+}
 /** The Drive sync root — if this is missing, Drive is not mounted or signed in. */
-export const OFFSITE_ROOT = process.env.CHURCH_BACKUP_OFFSITE_ROOT ?? path.join(HOME, "Google Drive", "My Drive");
+export const OFFSITE_ROOT = process.env.CHURCH_BACKUP_OFFSITE_ROOT ?? storagePath(
+  "googleDriveMyDrive",
+  path.join(HOME, "Google Drive", "My Drive"),
+);
 export const OFFSITE_DIR =
   process.env.CHURCH_BACKUP_OFFSITE ?? path.join(OFFSITE_ROOT, "Backups", "church-data");
 export const HEARTBEAT = path.join(HOME, "Automation", "heartbeats.jsonl");
