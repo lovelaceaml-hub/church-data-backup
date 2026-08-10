@@ -1,8 +1,11 @@
 # Setup Guide — Church Data Backup
 
-**Most of this is already done.** The backup is installed, running nightly at 3:30 AM, and has
-already protected your four Firebase church apps, Personal Plaud, and the LV
-Zion/Preaching database. One setup step remains: the shared Supabase database.
+**Most of this is already done.** The backup is installed, running nightly at 3:30 AM, and a real
+encrypted run completed at **2:20 PM on August 10, 2026** with exit 0. It reached **7/7 sources**;
+all new local/offsite files decrypted with data, the verifier reported **75/75 readable**, and the
+seven local/offsite encrypted pairs were byte-identical. One safety step remains: copy the
+encryption passphrase into your password manager. This was a restore-readability check, not a
+destructive restore against a live database.
 
 ---
 
@@ -14,7 +17,7 @@ pointless at exactly the moment you need it.
 
 1. Open Terminal and run:
    ```bash
-   security find-generic-password -s church-backup-passphrase -w
+   security find-generic-password -a "$USER" -s church-backup-passphrase -w
    ```
 2. Copy what it prints into your **password manager**, named something like
    *"Church backup passphrase"*.
@@ -24,19 +27,19 @@ whole point is that it survives the Mac.
 
 ---
 
-## Step 2 — Connect the remaining shared Supabase database
+## Step 2 — Review the completed seven-source check
 
-Six of your seven databases are backed up already. The LV Zion/Preaching
-connection was configured and restore-tested on August 1, 2026. The shared
-Supabase database still needs a password only you can fetch. Until this is done
-the backup reports *"1 awaiting setup"* and carries on — it is not broken, just
-incomplete.
+The shared Supabase database is configured in the account-scoped Keychain entry
+`church-backup-db-url-shared`; the August 10 encrypted run reached it along with all four Firestore
+projects, Preaching Partner, and Personal Plaud. No database password needs to be pasted into this
+repo or a command line. The run and verifier are complete; the fallback instructions below are
+only for a future reconfiguration.
 
 > Why not use the password already on this Mac? There is one, but it belongs to a limited
 > `family_budget_app` account that cannot see the Academy Quiz or the login tables. Backing up
 > through it would produce a backup that looks fine and is quietly missing most of your data.
 
-### For each of the two projects
+### If the dry-run ever says “awaiting setup” again
 
 **Project A — the shared database** (Bible Study Tracker + Academy Quiz + Family Budget)
 
@@ -63,9 +66,10 @@ Paste the connection string at the prompt and press Return. It asks twice to con
 cd ~/Projects/church-data-backup && npm run backup:dry
 ```
 
-All seven lines should say `ok`. Until the shared database is connected, its
-line will say `awaiting setup`. If one says the string is "the direct db.*
-host", you copied the wrong one — go back and pick **Session pooler**.
+All seven lines should say `ok`. If one says `awaiting setup` after a future
+Keychain change, repeat the shared-database steps above. If one says the string
+is "the direct db.* host", you copied the wrong one — go back and pick
+**Session pooler**.
 
 ---
 
@@ -80,4 +84,6 @@ If you want to look anyway:
 cd ~/Projects/church-data-backup && npm run verify
 ```
 
-That decrypts the most recent backup of each database and prints how many records are inside.
+That decrypts the most recent backup of each database and prints how many records are inside. The
+completed August 10 verification reported **75/75 readable** files and matching local/offsite
+pairs.

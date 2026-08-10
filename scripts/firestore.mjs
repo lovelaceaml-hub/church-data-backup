@@ -6,18 +6,24 @@
  * about a thousand documents, which is ~2% of the free daily read quota, so a
  * nightly full read costs nothing and needs no card on file.
  *
- * Auth comes from the gcloud credentials already on this Mac.
+ * Auth comes from the Firebase CLI account already signed in on this Mac.
  */
-import { execFileSync } from "node:child_process";
-import os from "node:os";
+import { createRequire } from "node:module";
 
-const GCLOUD = `${os.homedir()}/google-cloud-sdk/bin/gcloud`;
+const require = createRequire(import.meta.url);
+const firebaseAuth = require("firebase-tools/lib/auth.js");
+const firebaseScopes = require("firebase-tools/lib/scopes.js");
 
-export function accessToken() {
-  return execFileSync(GCLOUD, ["auth", "application-default", "print-access-token"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  }).trim();
+export async function accessToken() {
+  const account = firebaseAuth.getGlobalDefaultAccount();
+  if (!account?.tokens?.refresh_token) {
+    throw new Error("Firebase CLI credentials are missing — run: firebase login");
+  }
+  const refreshed = await firebaseAuth.getAccessToken(account.tokens.refresh_token, [firebaseScopes.CLOUD_PLATFORM]);
+  if (typeof refreshed?.access_token !== "string") {
+    throw new Error("Firebase CLI credentials returned no access token");
+  }
+  return refreshed.access_token;
 }
 
 async function api(url, token, body) {

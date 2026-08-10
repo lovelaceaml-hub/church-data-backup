@@ -74,13 +74,14 @@ export function rehearsalColumnNames(sourceName, rows, ddlColumns = []) {
 
 /** The passphrase env var name. Named, so it never lands on a command line. */
 const PASS_ENV = "CHURCH_BACKUP_PASSPHRASE";
+const KEYCHAIN_ACCOUNT = process.env.USER || os.userInfo().username;
 
 // ---------------------------------------------------------------- credentials
 
 /** Read one secret from the macOS Keychain. Returns "" when absent. */
 export function keychain(service) {
   try {
-    return execFileSync("/usr/bin/security", ["find-generic-password", "-s", service, "-w"], {
+    return execFileSync("/usr/bin/security", ["find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s", service, "-w"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
@@ -114,7 +115,7 @@ export function passphrase() {
       '  "church-backup-passphrase"\n' +
       "IMPORTANT: copy it into your password manager. Backups in Google Drive are\n" +
       "useless without it if this Mac is ever lost. Reveal it with:\n" +
-      "  security find-generic-password -s church-backup-passphrase -w"
+      "  security find-generic-password -a \"$USER\" -s church-backup-passphrase -w"
   );
   return generated;
 }

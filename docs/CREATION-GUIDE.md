@@ -47,6 +47,14 @@ which under launchd means a job that succeeds when you test it and fails at 3:30
 rejects a direct-host connection string up front and says why, rather than failing mysteriously
 later.
 
+### Firestore authentication is the Firebase CLI account
+
+The four Firestore projects are readable by the account already signed into the Firebase CLI, but
+not by the Mac's unrelated Google Cloud ADC account. The reader therefore imports the pinned
+`firebase-tools` package from this repo and refreshes the Firebase CLI account's Cloud Platform
+token at runtime. No OAuth client secret or token is stored in source, and a missing CLI login
+fails with the actionable command `firebase login`.
+
 ## What was reused rather than invented
 
 Almost all of it, from

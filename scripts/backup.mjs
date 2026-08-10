@@ -106,10 +106,10 @@ function record(name, state, summary) {
 async function backupFirestore(pass, date) {
   let token;
   try {
-    token = accessToken();
+    token = await accessToken();
   } catch {
     for (const { project } of FIRESTORE_PROJECTS) {
-      record(project, "fail", "no Google credentials — run: gcloud auth application-default login");
+      record(project, "fail", "no Firebase CLI credentials — run: firebase login (or firebase login --reauth)");
     }
     return;
   }

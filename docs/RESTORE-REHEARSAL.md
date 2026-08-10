@@ -2,6 +2,26 @@
 
 *An untested backup is worse than none, because it makes you feel safe. This is the test.*
 
+## August 10, 2026 — PASSED — encrypted backup and restore-readability verification
+
+A real encrypted backup completed at **2:20 PM** with exit 0 and reached **7/7 sources**:
+
+| Source | Result |
+|---|---|
+| `lv-zion-duties` | 7 collections, 644 documents |
+| `lv-wm-prayer` | 5 collections, 365 documents |
+| `lvz-rooms` | 5 collections, 194 documents |
+| `lvz-tours-2026` | 4 collections, 10 documents |
+| Shared Supabase | 54 tables, 3,771 rows |
+| Preaching Partner | 489 tables, 9,015 rows |
+| Personal Plaud | 23 tables, 4,742 rows |
+
+Every new local and offsite encrypted file decrypted and contained data. The overall verifier
+reported **75/75 readable**, and all seven local/offsite encrypted pairs were byte-identical.
+This verifies encryption, offsite copying, decryption, and readability. It did **not** run a
+destructive restore against a live database; the isolated restore rehearsals below remain the
+evidence for the non-destructive restore paths.
+
 ## August 1, 2026 — PASSED — LV Zion / Preaching Supabase
 
 The first real encrypted backup of the shared LV Zion production database was
@@ -119,8 +139,8 @@ This is the argument for rehearsing rather than trusting. The bug was in the cle
 only ever runs during a rehearsal — but the same page-one-only mistake in the *backup* path would
 have produced backups quietly missing everything past the first few hundred documents.
 
-### Still awaiting setup
+### Current status
 
-The shared Supabase database (Bible Study Tracker, Academy Quiz, and Family
-Budget) still has no connection string in the Keychain. The LV Zion/Preaching
-Supabase backup and restore path is now proven against real data.
+All seven sources now have a live encrypted local/offsite pair with readable contents. The
+August 10 verification intentionally stopped at decryption/readability; no live database was
+overwritten or destructively restored.

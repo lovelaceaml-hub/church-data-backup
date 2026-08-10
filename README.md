@@ -1,35 +1,37 @@
 # Church Data Backup
 
 Nightly encrypted backups of everything your church apps store — kept on this Mac and in your
-Google Drive, with a restore that has actually been tested.
+Google Drive, with decryption and restore-readability actually tested.
 
 ## Quick links
 
 | | |
 |---|---|
 | **What it does, in plain language** | [docs/USER-MANUAL.md](docs/USER-MANUAL.md) |
-| **The two steps still needing you** | [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) |
-| **Proof the backups actually restore** | [docs/RESTORE-REHEARSAL.md](docs/RESTORE-REHEARSAL.md) |
+| **One safety step still needing you** | [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) |
+| **Proof the backup files are readable** | [docs/RESTORE-REHEARSAL.md](docs/RESTORE-REHEARSAL.md) |
 | **How it was built and why** | [docs/CREATION-GUIDE.md](docs/CREATION-GUIDE.md) |
 | Runs by itself | Every night at 3:30 AM — nothing to open |
 | Backups live in | `~/Backups/church-data/` · `Google Drive/My Drive/Backups/church-data/` |
 
 ## Status
 
-**Live.** Six of seven databases back up nightly. The LV Zion/Preaching
-Supabase database completed its first real encrypted backup and restore
-rehearsal on August 1, 2026. Only the shared Supabase database still awaits a
-connection string — [Setup Guide step 2](docs/SETUP-GUIDE.md).
+**Live and verified.** A real encrypted backup completed at **2:20 PM on August
+10, 2026** with exit 0 and **7/7 sources**. Every new local and offsite file
+decrypted and contained data; the overall verifier reported **75/75 readable**,
+and all seven local/offsite encrypted pairs were byte-identical. This proves
+backup, copy, and restore-readability; it did not run a destructive restore
+against a live database.
 
 | Database | Backed up | Restore rehearsed |
 |---|---|---|
-| Worship duties + New Song | Yes — 589 documents | Yes — 589/589, byte-identical |
-| Morning Prayer | Yes — 358 documents | Covered by the same code path |
-| Study Rooms | Yes — 129 documents | Yes — 129/129, isolated restore cleaned up |
-| Exhibition Tours | Yes — 10 documents | Yes — 10/10, byte-identical |
-| Personal Plaud (transcripts, to-dos, memories) | Yes — 2,138 rows, 23 tables | Yes — byte-identical, integrity-checked |
-| Bible Study Tracker · Academy Quiz · Family Budget | **Awaiting connection string** | Not yet |
-| Preaching Partner | Yes — 471 tables, 5,819 rows | Yes — 206 non-empty tables plus all 6 Study Rooms tables matched; scratch schema removed |
+| Worship duties + New Song | Encrypted backup — 7 collections, 644 documents | Readability verified; prior isolated rehearsal: 589/589, byte-identical |
+| Morning Prayer | Encrypted backup — 5 collections, 365 documents | Readability verified; same code path |
+| Study Rooms | Encrypted backup — 5 collections, 194 documents | Readability verified; prior isolated rehearsal: 129/129, cleaned up |
+| Exhibition Tours | Encrypted backup — 4 collections, 10 documents | Readability verified; prior isolated rehearsal: 10/10, byte-identical |
+| Personal Plaud (transcripts, to-dos, memories) | Encrypted backup — 23 tables, 4,742 rows | Readability verified; prior isolated rehearsal: byte-identical, integrity-checked |
+| Bible Study Tracker · Academy Quiz · Family Budget | Encrypted backup — 54 tables, 3,771 rows (85 policy-skipped) | Readability verified; no destructive restore run |
+| Preaching Partner | Encrypted backup — 489 tables, 9,015 rows (82 policy-skipped) | Readability verified; prior isolated restore rehearsal retained |
 
 ## Everyday commands
 

@@ -11,6 +11,7 @@
     "restore": "node scripts/restore.mjs"
   },
   "dependencies": {
+    "firebase-tools": "15.26.0",
     "postgres": "^3.4.9"
   }
 }
