@@ -22,14 +22,15 @@ import {
   BACKUP_DIR,
   KEEP_DAILY,
   KEEP_WEEKLY,
-  copyOffsite,
   encryptTo,
   ensureBackupDir,
   heartbeat,
   isoWeek,
   keychain,
   passphrase,
+  promoteWeeklyCopies,
   rotate,
+  syncOffsite,
 } from "./lib.mjs";
 import { accessToken, dumpFirestore } from "./firestore.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
@@ -132,7 +133,7 @@ async function backupFirestore(pass, date) {
       );
       const file = path.join(BACKUP_DIR, `daily-${date}-${project}.json.enc`);
       encryptTo(file, payload, pass);
-      record(project, "ok", `${summary} → ${path.basename(file)}, ${copyOffsite(file)}`);
+      record(project, "ok", `${summary} → ${path.basename(file)}`);
     } catch (e) {
       record(project, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
     }
@@ -177,7 +178,7 @@ async function backupSupabase(pass, date) {
       );
       const file = path.join(BACKUP_DIR, `daily-${date}-${name}.json.enc`);
       encryptTo(file, payload, pass);
-      record(name, unreadable === 0 ? "ok" : "fail", `${summary} → ${path.basename(file)}, ${copyOffsite(file)}`);
+      record(name, unreadable === 0 ? "ok" : "fail", `${summary} → ${path.basename(file)}`);
     } catch (e) {
       record(name, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
     } finally {
@@ -207,7 +208,7 @@ async function backupSqlite(pass, date) {
       // record below still reports "fail" so the alarm fires either way.
       const file = path.join(BACKUP_DIR, `daily-${date}-${name}.sqlite.enc`);
       encryptTo(file, buffer, pass);
-      record(name, integrityOk ? "ok" : "fail", `${summary} → ${path.basename(file)}, ${copyOffsite(file)}`);
+      record(name, integrityOk ? "ok" : "fail", `${summary} → ${path.basename(file)}`);
     } catch (e) {
       record(name, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
     }
@@ -231,24 +232,33 @@ await backupSqlite(pass, date);
 if (!DRY_RUN) {
   // Sunday's set is promoted to the weekly keep-list before rotation runs.
   if (now.getUTCDay() === 0) {
-    for (const f of fs.readdirSync(BACKUP_DIR).filter((n) => n.startsWith(`daily-${date}-`))) {
-      const weekly = f.replace(`daily-${date}-`, `weekly-${isoWeek(now)}-`);
-      fs.copyFileSync(path.join(BACKUP_DIR, f), path.join(BACKUP_DIR, weekly));
-      fs.chmodSync(path.join(BACKUP_DIR, weekly), 0o600);
-      copyOffsite(path.join(BACKUP_DIR, weekly));
+    const weekly = promoteWeeklyCopies(BACKUP_DIR, date, isoWeek(now));
+    for (const failure of weekly.failures) {
+      failures.push(`weekly promotion ${failure.name}: ${failure.code}`);
+      console.log(`\n  !! Weekly promotion failed for ${failure.name} (${failure.code}); daily offsite sync will still run.`);
     }
   }
-  // Rotation is per source, so one source failing cannot age out another's history.
-  let deleted = 0;
-  for (const source of [...FIRESTORE_PROJECTS.map((f) => f.project), ...SUPABASE_DBS.map((d) => d.name)]) {
-    deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY).deleted;
-    deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY).deleted;
+
+  const offsite = await syncOffsite();
+  if (!offsite.ok) {
+    failures.push(`offsite: ${offsite.error}`);
+    console.log(`\n  !! Google Drive copy failed after ${offsite.attempts} attempts — ${offsite.error}`);
+    console.log("     Local encrypted backups were kept, and local rotation is paused until Drive catches up.");
+  } else {
+    console.log(`\n  ok  Google Drive verified ${offsite.total} encrypted file(s) (${offsite.copied} copied, ${offsite.verified} already matched)`);
+
+    // Only age out local history after Drive has caught up successfully.
+    let deleted = 0;
+    for (const source of [...FIRESTORE_PROJECTS.map((f) => f.project), ...SUPABASE_DBS.map((d) => d.name)]) {
+      deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY).deleted;
+      deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY).deleted;
+    }
+    for (const source of SQLITE_DBS.map((d) => d.name)) {
+      deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, ".sqlite.enc").deleted;
+      deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, ".sqlite.enc").deleted;
+    }
+    if (deleted) console.log(`\nRotated out ${deleted} expired backup file(s).`);
   }
-  for (const source of SQLITE_DBS.map((d) => d.name)) {
-    deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, ".sqlite.enc").deleted;
-    deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, ".sqlite.enc").deleted;
-  }
-  if (deleted) console.log(`\nRotated out ${deleted} expired backup file(s).`);
 }
 
 const ok = results.filter((r) => r.ok).length;

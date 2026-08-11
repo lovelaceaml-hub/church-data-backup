@@ -78,6 +78,12 @@ is "the direct db.* host", you copied the wrong one — go back and pick
 You don't have to check. The Watchman looks at this every morning and messages you **only if it
 stops**. Silence means the backups are running.
 
+The Drive leg is fail-loud: it retries three times, exits non-zero, and writes a failed heartbeat
+when the configured Drive root is unavailable. Local encrypted backups remain in
+`/Users/anthony/Backups/church-data/`, and rotation pauses until the mounted
+[Drive folder](</Users/anthony/Library/CloudStorage/GoogleDrive-lovelace.aml@gmail.com/My Drive/Backups/church-data>)
+has caught up and every copied file is SHA-256 verified.
+
 If you want to look anyway:
 
 ```bash

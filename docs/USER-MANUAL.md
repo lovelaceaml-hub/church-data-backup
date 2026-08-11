@@ -61,6 +61,11 @@ was restored and checked document-by-document against the live data on July 28, 
 The Watchman checks this every morning and messages you only if it stops working, so you should
 not need to remember anything. To look yourself:
 
+If Google Drive is signed out or unmounted at 3:30 AM, the local encrypted backup still completes.
+The job retries the Drive copy three times, then marks the run failed so Watchman can alert you. It
+does not throw away older local backups while Drive is unavailable; the next healthy night catches
+up every retained encrypted file automatically.
+
 ```bash
 tail -20 ~/Library/Logs/church-data-backup/backup.log
 ```

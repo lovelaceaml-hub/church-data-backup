@@ -8,7 +8,7 @@
  *
  *   - it writes a heartbeat (the budget job does not, which is why its silent
  *     failure on July 23 2026 went unnoticed for four days), and
- *   - it copies the finished file off the Mac.
+ *   - it synchronizes encrypted files off the Mac with retry and verification.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -172,23 +172,114 @@ export function ensureBackupDir() {
   return BACKUP_DIR;
 }
 
-/**
- * Copy the finished encrypted file to Google Drive. Only ever .enc files leave
- * the Mac. Returns a short status string for the report rather than throwing —
- * a Drive that is signed out must not cost us the local backup.
- */
-export function copyOffsite(filePath) {
-  try {
-    // Check the Drive sync root, not the target folder — the target is ours to
-    // create. Guarding on the target meant the very first run always skipped.
-    if (!fs.existsSync(OFFSITE_ROOT)) return "offsite skipped (Google Drive not signed in)";
-    fs.mkdirSync(OFFSITE_DIR, { recursive: true });
-    const target = path.join(OFFSITE_DIR, path.basename(filePath));
-    fs.copyFileSync(filePath, target);
-    return "offsite copied";
-  } catch (e) {
-    return `offsite FAILED (${e.code ?? e.name})`;
+function fileDigest(filePath) {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function filesMatch(left, right) {
+  if (!fs.existsSync(right)) return false;
+  if (fs.statSync(left).size !== fs.statSync(right).size) return false;
+  return fileDigest(left) === fileDigest(right);
+}
+
+/** Synchronize every retained encrypted backup to an available Drive mount. */
+export function syncOffsiteOnce({ sourceDir = BACKUP_DIR, offsiteRoot = OFFSITE_ROOT, offsiteDir = OFFSITE_DIR } = {}) {
+  if (!fs.existsSync(offsiteRoot)) {
+    const error = new Error("Google Drive is not mounted or signed in");
+    error.code = "DRIVE_UNAVAILABLE";
+    throw error;
   }
+
+  fs.mkdirSync(offsiteDir, { recursive: true });
+  const files = fs.readdirSync(sourceDir).filter((name) => name.endsWith(".enc")).sort();
+  let copied = 0;
+  let verified = 0;
+  const failures = [];
+
+  for (const name of files) {
+    try {
+      const source = path.join(sourceDir, name);
+      const target = path.join(offsiteDir, name);
+      if (filesMatch(source, target)) {
+        verified += 1;
+        continue;
+      }
+
+      const temp = `${target}.tmp-${process.pid}`;
+      try {
+        fs.copyFileSync(source, temp);
+        fs.chmodSync(temp, 0o600);
+        if (!filesMatch(source, temp)) throw new Error(`verification failed for ${name}`);
+        fs.renameSync(temp, target);
+        copied += 1;
+      } finally {
+        fs.rmSync(temp, { force: true });
+      }
+    } catch (error) {
+      failures.push({ name, code: error.code ?? error.name ?? "Error" });
+    }
+  }
+
+  if (failures.length) {
+    const error = new Error(
+      `${failures.length} encrypted file(s) failed: ${failures.slice(0, 3).map((item) => `${item.name} (${item.code})`).join(", ")}`
+    );
+    error.code = "OFFSITE_FILE_FAILURE";
+    error.partial = { copied, verified, total: files.length, failed: failures.length };
+    throw error;
+  }
+
+  return { copied, verified, total: files.length };
+}
+
+/** Retry the complete offsite sync and return a heartbeat-safe result. */
+export async function syncOffsite({
+  sourceDir = BACKUP_DIR,
+  offsiteRoot = OFFSITE_ROOT,
+  offsiteDir = OFFSITE_DIR,
+  attempts = Number(process.env.CHURCH_BACKUP_OFFSITE_ATTEMPTS ?? 3),
+  delayMs = Number(process.env.CHURCH_BACKUP_OFFSITE_RETRY_MS ?? 20_000),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+} = {}) {
+  const tries = Number.isInteger(attempts) && attempts > 0 ? attempts : 3;
+  let lastError;
+
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
+    try {
+      const result = syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir });
+      return { ok: true, attempts: attempt, ...result };
+    } catch (error) {
+      lastError = error;
+      if (attempt < tries) await sleep(Math.max(0, delayMs));
+    }
+  }
+
+  return {
+    ok: false,
+    attempts: tries,
+    ...(lastError?.partial ?? {}),
+    error: `${lastError?.code ?? lastError?.name ?? "Error"}: ${String(lastError?.message ?? "offsite sync failed").slice(0, 160)}`,
+  };
+}
+
+/** Promote Sunday's daily files independently so one failure cannot block sync. */
+export function promoteWeeklyCopies(dir, date, week) {
+  const files = fs.readdirSync(dir).filter((name) => name.startsWith(`daily-${date}-`) && name.endsWith(".enc"));
+  const failures = [];
+  let copied = 0;
+
+  for (const name of files) {
+    const weekly = name.replace(`daily-${date}-`, `weekly-${week}-`);
+    try {
+      fs.copyFileSync(path.join(dir, name), path.join(dir, weekly));
+      fs.chmodSync(path.join(dir, weekly), 0o600);
+      copied += 1;
+    } catch (error) {
+      failures.push({ name, code: error.code ?? error.name ?? "Error" });
+    }
+  }
+
+  return { copied, failures };
 }
 
 // ------------------------------------------------------------------- rotation

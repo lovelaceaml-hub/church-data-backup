@@ -11,8 +11,9 @@ Google Drive, with decryption and restore-readability actually tested.
 | **One safety step still needing you** | [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) |
 | **Proof the backup files are readable** | [docs/RESTORE-REHEARSAL.md](docs/RESTORE-REHEARSAL.md) |
 | **How it was built and why** | [docs/CREATION-GUIDE.md](docs/CREATION-GUIDE.md) |
+| **Current handoff** | [docs/HANDOFF.md](docs/HANDOFF.md) |
 | Runs by itself | Every night at 3:30 AM — nothing to open |
-| Backups live in | `~/Backups/church-data/` · `Google Drive/My Drive/Backups/church-data/` |
+| Backups live in | `/Users/anthony/Backups/church-data/` · [Google Drive copy](</Users/anthony/Library/CloudStorage/GoogleDrive-lovelace.aml@gmail.com/My Drive/Backups/church-data>) |
 
 ## Status
 
@@ -22,6 +23,11 @@ decrypted and contained data; the overall verifier reported **75/75 readable**,
 and all seven local/offsite encrypted pairs were byte-identical. This proves
 backup, copy, and restore-readability; it did not run a destructive restore
 against a live database.
+
+If Google Drive is temporarily unmounted, the nightly job retries three times,
+reports a failure to Watchman, keeps every local encrypted copy, and pauses
+local rotation. The next successful run catches up and SHA-256-verifies every
+retained encrypted file before rotation resumes.
 
 | Database | Backed up | Restore rehearsed |
 |---|---|---|

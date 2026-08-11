@@ -68,6 +68,10 @@ nightly since July 16:
 - the explicit `chmod 0700` on the directory, because `mkdir`'s mode is masked by umask and is a
   no-op when the directory already exists
 - daily/weekly rotation with zero-padded names, so a lexical sort is a chronological sort
+- complete offsite synchronization after local creation: three attempts, an atomic temp-file
+  copy, SHA-256 verification, and catch-up of every retained `.enc` file
+- fail-loud Drive handling: a failed heartbeat and non-zero exit while local encrypted files are
+  preserved and local rotation pauses until offsite redundancy is restored
 - `postgres.js`, already a dependency of three projects — no Homebrew, no Docker, no `pg_dump`
 
 Two deliberate differences, both fixes:
