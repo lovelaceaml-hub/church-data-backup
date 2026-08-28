@@ -15,9 +15,11 @@
  *     that is exactly why nobody noticed it skip July 23 2026.
  *   - Nothing unencrypted is ever written to disk.
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   BACKUP_DIR,
   KEEP_DAILY,
@@ -35,6 +37,12 @@ import {
 import { accessToken, dumpFirestore } from "./firestore.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
 import { dumpSqlite } from "./sqlite.mjs";
+import {
+  createReceipt,
+  isCompleteVerifiedRun,
+  newReceiptRunId,
+  publishReceipt,
+} from "./receipt.mjs";
 
 const DRY_RUN = process.argv.includes("--dry-run");
 
@@ -81,6 +89,8 @@ const SQLITE_DBS = [
 const results = [];
 const failures = [];
 const pending = [];
+let preachingBackup;
+let receiptStatus = "not emitted";
 
 /**
  * Three outcomes, not two.
@@ -101,6 +111,32 @@ function record(name, state, summary) {
   if (state === "pending") pending.push(name);
   console.log(`${{ ok: "  ok ", fail: "  !! ", pending: "  .. " }[state]}${name.padEnd(22)} ${summary}`);
 }
+
+const BACKUP_LOCK_FILE = path.join(BACKUP_DIR, ".backup.lock");
+
+/**
+ * Re-enter the real backup under macOS's kernel-backed advisory lock.
+ * `lockf -k` keeps the coordination file after exit, so a crashed process
+ * releases the lock without leaving stale PID-reclamation races behind.
+ */
+function runUnderBackupLock() {
+  if (DRY_RUN || process.env.CHURCH_BACKUP_LOCK_HELD === "1") return;
+
+  ensureBackupDir();
+  const result = spawnSync(
+    "/usr/bin/lockf",
+    ["-s", "-k", BACKUP_LOCK_FILE, process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env, CHURCH_BACKUP_LOCK_HELD: "1" },
+      stdio: "inherit",
+    },
+  );
+  if (result.error) console.error("\n  !! Backup not started — the backup lock could not be launched.");
+  process.exit(result.status ?? 1);
+}
+
+runUnderBackupLock();
 
 // ------------------------------------------------------------------- Firestore
 
@@ -178,6 +214,14 @@ async function backupSupabase(pass, date) {
       );
       const file = path.join(BACKUP_DIR, `daily-${date}-${name}.json.enc`);
       encryptTo(file, payload, pass);
+      if (name === "supabase-preaching" && unreadable === 0) {
+        preachingBackup = {
+          source: name,
+          file,
+          completedAt: new Date().toISOString(),
+          counts: { tables, rows, skipped },
+        };
+      }
       record(name, unreadable === 0 ? "ok" : "fail", `${summary} → ${path.basename(file)}`);
     } catch (e) {
       record(name, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
@@ -219,6 +263,7 @@ async function backupSqlite(pass, date) {
 
 const now = new Date();
 const date = now.toISOString().slice(0, 10);
+const receiptRunId = newReceiptRunId();
 
 console.log(`Church data backup — ${now.toLocaleString()}${DRY_RUN ? "  [DRY RUN]" : ""}`);
 
@@ -242,10 +287,41 @@ if (!DRY_RUN) {
   const offsite = await syncOffsite();
   if (!offsite.ok) {
     failures.push(`offsite: ${offsite.error}`);
+    receiptStatus = "not emitted (offsite sync not verified)";
     console.log(`\n  !! Google Drive copy failed after ${offsite.attempts} attempts — ${offsite.error}`);
     console.log("     Local encrypted backups were kept, and local rotation is paused until Drive catches up.");
+    console.log("     Backup receipt not emitted because the complete encrypted offsite sync did not finish.");
   } else {
     console.log(`\n  ok  Google Drive verified ${offsite.total} encrypted file(s) (${offsite.copied} copied, ${offsite.verified} already matched)`);
+
+    const allSourcesComplete = failures.length === 0 && pending.length === 0;
+    if (!isCompleteVerifiedRun({ sourceBackup: preachingBackup, allSourcesComplete, offsite })) {
+      receiptStatus = "not emitted (backup incomplete)";
+      console.log("     Backup receipt not emitted because the complete source set or Preaching snapshot was not verified.");
+    } else {
+      try {
+        const receipt = createReceipt({
+          runId: receiptRunId,
+          completedAt: preachingBackup.completedAt,
+          snapshot: preachingBackup.counts,
+          sourceBackup: preachingBackup,
+          allSourcesComplete,
+          encryptedPath: preachingBackup.file,
+          offsite,
+        });
+        const delivery = await publishReceipt(receipt);
+        if (delivery.ok) {
+          receiptStatus = `delivered (${delivery.attempts} attempt${delivery.attempts === 1 ? "" : "s"})`;
+          console.log(`\n  ok  Backup receipt delivered (${delivery.attempts} attempt${delivery.attempts === 1 ? "" : "s"})`);
+        } else {
+          receiptStatus = `missing delivery (${delivery.reason})`;
+          console.log(`\n  !! Backup receipt missing delivery (${delivery.reason}); the repair gate remains blocked.`);
+        }
+      } catch {
+        receiptStatus = "missing delivery (publisher error)";
+        console.log("\n  !! Backup receipt missing delivery (publisher error); the repair gate remains blocked.");
+      }
+    }
 
     // Only age out local history after Drive has caught up successfully.
     let deleted = 0;
@@ -267,6 +343,7 @@ const total = results.length;
 const parts = [`${ok}/${total} sources backed up`];
 if (pending.length) parts.push(`${pending.length} awaiting setup (${pending.join(", ")})`);
 if (failures.length) parts.push(`FAILED: ${failures.join("; ")}`);
+if (!DRY_RUN) parts.push(`backup receipt: ${receiptStatus}`);
 const detail = parts.join(" · ");
 
 console.log(`\n${failures.length ? "FAILED" : pending.length ? "OK (setup incomplete)" : "Complete"} — ${detail}`);

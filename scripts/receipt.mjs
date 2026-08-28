@@ -1,0 +1,271 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+
+import { keychain } from "./lib.mjs";
+
+export const RECEIPT_FORMAT = "lv-zion-backup-receipt";
+export const RECEIPT_VERSION = 1;
+export const RECEIPT_SOURCE = "supabase-preaching";
+export const RECEIPT_ENDPOINT_SERVICE = "church-backup-receipt-endpoint";
+export const RECEIPT_SECRET_SERVICE = "church-backup-receipt-secret-v1";
+
+const DEFAULT_ATTEMPTS = 3;
+const DEFAULT_RETRY_DELAY_MS = 1_000;
+const DEFAULT_TIMEOUT_MS = 15_000;
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasExactKeys(value, expected) {
+  if (!isRecord(value)) return false;
+  const actual = Object.keys(value).sort();
+  return actual.length === expected.length && expected.every((key) => Object.hasOwn(value, key));
+}
+
+function isNonNegativeInteger(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function isIsoTimestamp(value) {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function isSha256(value) {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+/** Create the idempotency key for one backup run. */
+export function newReceiptRunId() {
+  return randomUUID();
+}
+
+/**
+ * The receipt is intentionally a small, closed shape. Keeping validation here
+ * prevents a future caller from accidentally sending a backup path or row.
+ */
+export function validateReceipt(receipt) {
+  if (
+    !hasExactKeys(receipt, [
+      "format",
+      "version",
+      "runId",
+      "source",
+      "completedAt",
+      "verifiedAt",
+      "counts",
+      "encrypted",
+      "offsite",
+    ]) ||
+    receipt.format !== RECEIPT_FORMAT ||
+    receipt.version !== RECEIPT_VERSION ||
+    typeof receipt.runId !== "string" ||
+    !/^[A-Za-z0-9_-]{8,128}$/.test(receipt.runId) ||
+    receipt.source !== RECEIPT_SOURCE ||
+    !isIsoTimestamp(receipt.completedAt) ||
+    !isIsoTimestamp(receipt.verifiedAt) ||
+    Date.parse(receipt.verifiedAt) < Date.parse(receipt.completedAt)
+  ) {
+    throw new Error("Backup receipt has an invalid top-level shape.");
+  }
+
+  if (
+    !hasExactKeys(receipt.counts, ["tables", "rows", "skipped"]) ||
+    !isNonNegativeInteger(receipt.counts.tables) ||
+    !isNonNegativeInteger(receipt.counts.rows) ||
+    !isNonNegativeInteger(receipt.counts.skipped)
+  ) {
+    throw new Error("Backup receipt has invalid snapshot counts.");
+  }
+
+  if (
+    !hasExactKeys(receipt.encrypted, ["bytes", "sha256"]) ||
+    !Number.isSafeInteger(receipt.encrypted.bytes) ||
+    receipt.encrypted.bytes <= 0 ||
+    !isSha256(receipt.encrypted.sha256)
+  ) {
+    throw new Error("Backup receipt has invalid encrypted-file evidence.");
+  }
+
+  if (
+    !hasExactKeys(receipt.offsite, ["verified", "encryptedFileCount"]) ||
+    receipt.offsite.verified !== true ||
+    !Number.isSafeInteger(receipt.offsite.encryptedFileCount) ||
+    receipt.offsite.encryptedFileCount <= 0
+  ) {
+    throw new Error("Backup receipt has invalid offsite evidence.");
+  }
+
+  return true;
+}
+
+/**
+ * A receipt may be made only for a complete run whose target snapshot and
+ * complete encrypted offsite sync both succeeded.
+ */
+export function isCompleteVerifiedRun({ sourceBackup, allSourcesComplete, offsite }) {
+  return Boolean(
+    sourceBackup?.source === RECEIPT_SOURCE &&
+      allSourcesComplete === true &&
+      offsite?.ok === true &&
+      Number.isSafeInteger(offsite.total) &&
+      offsite.total > 0,
+  );
+}
+
+/**
+ * Build a privacy-safe receipt from the aggregate snapshot result and the
+ * encrypted file. The file path is used only locally to calculate the digest;
+ * it is never copied into the returned payload.
+ */
+export function createReceipt({
+  runId,
+  completedAt,
+  snapshot,
+  sourceBackup,
+  allSourcesComplete,
+  encryptedPath,
+  offsite,
+  now = new Date(),
+}) {
+  if (
+    typeof runId !== "string" ||
+    !/^[A-Za-z0-9_-]{8,128}$/.test(runId) ||
+    !isIsoTimestamp(completedAt) ||
+    !isCompleteVerifiedRun({ sourceBackup, allSourcesComplete, offsite }) ||
+    !isRecord(snapshot) ||
+    typeof encryptedPath !== "string" ||
+    !encryptedPath.endsWith(".enc") ||
+    !(now instanceof Date) ||
+    !Number.isFinite(now.getTime())
+  ) {
+    throw new Error("Backup receipt cannot be created from an incomplete run.");
+  }
+
+  const counts = {
+    tables: snapshot.tables,
+    rows: snapshot.rows,
+    skipped: snapshot.skipped,
+  };
+  if (
+    !isNonNegativeInteger(counts.tables) ||
+    !isNonNegativeInteger(counts.rows) ||
+    !isNonNegativeInteger(counts.skipped)
+  ) {
+    throw new Error("Backup receipt cannot be created from invalid snapshot counts.");
+  }
+
+  const stat = fs.statSync(encryptedPath);
+  if (!stat.isFile() || stat.size <= 0) {
+    throw new Error("Backup receipt cannot be created without an encrypted file.");
+  }
+  const sha256 = createHash("sha256").update(fs.readFileSync(encryptedPath)).digest("hex");
+
+  const receipt = {
+    format: RECEIPT_FORMAT,
+    version: RECEIPT_VERSION,
+    runId,
+    source: RECEIPT_SOURCE,
+    completedAt,
+    verifiedAt: now.toISOString(),
+    counts,
+    encrypted: { bytes: stat.size, sha256 },
+    offsite: {
+      verified: true,
+      encryptedFileCount: offsite.total,
+    },
+  };
+  validateReceipt(receipt);
+  return receipt;
+}
+
+function readReceiptSettings(keychainReader) {
+  let endpoint;
+  let secret;
+  try {
+    endpoint = String(keychainReader(RECEIPT_ENDPOINT_SERVICE) ?? "").trim();
+    secret = String(keychainReader(RECEIPT_SECRET_SERVICE) ?? "").trim();
+  } catch {
+    return { ok: false, reason: "keychain_unavailable" };
+  }
+  if (!endpoint || !secret) return { ok: false, reason: "receipt_not_configured" };
+
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) {
+      return { ok: false, reason: "receipt_endpoint_invalid" };
+    }
+  } catch {
+    return { ok: false, reason: "receipt_endpoint_invalid" };
+  }
+
+  return { ok: true, endpoint, secret };
+}
+
+function retryableStatus(status) {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
+/**
+ * Deliver one receipt with bounded retries. Delivery is best effort from the
+ * backup job's point of view: a missing Vercel endpoint must leave the backup
+ * successful while keeping the repair gate blocked until a receipt arrives.
+ */
+export async function publishReceipt(
+  receipt,
+  {
+    keychainReader = keychain,
+    fetchImpl = fetch,
+    attempts = DEFAULT_ATTEMPTS,
+    delayMs = DEFAULT_RETRY_DELAY_MS,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  } = {},
+) {
+  try {
+    validateReceipt(receipt);
+  } catch {
+    return { ok: false, attempts: 0, reason: "invalid_receipt" };
+  }
+
+  const settings = readReceiptSettings(keychainReader);
+  if (!settings.ok) return { ok: false, attempts: 0, reason: settings.reason };
+
+  const tries = Number.isSafeInteger(attempts) && attempts > 0 ? attempts : DEFAULT_ATTEMPTS;
+  const retryDelay = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : DEFAULT_RETRY_DELAY_MS;
+  const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
+  let reason = "network_error";
+  let status;
+  let attemptsMade = 0;
+
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
+    attemptsMade = attempt;
+    try {
+      const response = await fetchImpl(settings.endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${settings.secret}`,
+          "Content-Type": "application/json",
+          "Idempotency-Key": receipt.runId,
+        },
+        body: JSON.stringify(receipt),
+        signal: AbortSignal.timeout(timeout),
+      });
+      const responseStatus = Number(response?.status);
+      status = Number.isInteger(responseStatus) ? responseStatus : undefined;
+      if (response?.ok === true || (status >= 200 && status < 300)) {
+        return { ok: true, attempts: attempt, ...(Number.isInteger(status) ? { status } : {}) };
+      }
+      reason = Number.isInteger(status) ? `http_${status}` : "invalid_response";
+      if (!retryableStatus(status) || attempt === tries) break;
+    } catch {
+      reason = "network_error";
+      status = undefined;
+      if (attempt === tries) break;
+    }
+    await sleep(retryDelay);
+  }
+
+  return { ok: false, attempts: attemptsMade, reason, ...(Number.isInteger(status) ? { status } : {}) };
+}
