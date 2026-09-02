@@ -182,8 +182,47 @@ function filesMatch(left, right) {
   return fileDigest(left) === fileDigest(right);
 }
 
+/**
+ * Error codes that mean "the Drive mount was busy", not "this file is bad".
+ *
+ * Observed 2026-08-31 and 2026-09-01: the 03:30 run reported five files
+ * failing with `Unknown system error -11` while the mount was present and
+ * signed in. Checked afterwards, all 136 encrypted backups were on Drive at
+ * matching sizes and read back cleanly, so nothing was actually lost. The
+ * File Provider mount had simply not finished materializing those paths when
+ * the sync read them, and it caught up minutes later.
+ *
+ * libuv has no name for macOS errno 11 (EDEADLK), so Node surfaces the code
+ * as the literal string "Unknown system error -11"; that prefix is matched
+ * rather than the exact number so a neighbouring unmapped errno behaves the
+ * same way.
+ *
+ * This does NOT soften a missing or signed-out mount. That is still checked
+ * first and still throws DRIVE_UNAVAILABLE, because the project contract
+ * treats an absent mount as a real redundancy failure.
+ */
+const TRANSIENT_OFFSITE_CODES = new Set([
+  "EAGAIN", "EBUSY", "EDEADLK", "EINTR", "EIO", "ENOTCONN", "ETIMEDOUT",
+]);
+
+function isTransientOffsiteError(error) {
+  const code = error?.code;
+  if (typeof code !== "string") return false;
+  return TRANSIENT_OFFSITE_CODES.has(code) || code.startsWith("Unknown system error");
+}
+
 /** Synchronize every retained encrypted backup to an available Drive mount. */
-export function syncOffsiteOnce({ sourceDir = BACKUP_DIR, offsiteRoot = OFFSITE_ROOT, offsiteDir = OFFSITE_DIR } = {}) {
+export function syncOffsiteOnce({
+  sourceDir = BACKUP_DIR,
+  offsiteRoot = OFFSITE_ROOT,
+  offsiteDir = OFFSITE_DIR,
+  fileAttempts = Number(process.env.CHURCH_BACKUP_OFFSITE_FILE_ATTEMPTS ?? 3),
+  fileBackoffMs = Number(process.env.CHURCH_BACKUP_OFFSITE_FILE_BACKOFF_MS ?? 1_000),
+  waitSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+  // Injectable so a test can reproduce a busy mount. Production always uses
+  // the real copy; a transient Drive error cannot be provoked on demand.
+  copyFile = fs.copyFileSync,
+} = {}) {
   if (!fs.existsSync(offsiteRoot)) {
     const error = new Error("Google Drive is not mounted or signed in");
     error.code = "DRIVE_UNAVAILABLE";
@@ -192,31 +231,54 @@ export function syncOffsiteOnce({ sourceDir = BACKUP_DIR, offsiteRoot = OFFSITE_
 
   fs.mkdirSync(offsiteDir, { recursive: true });
   const files = fs.readdirSync(sourceDir).filter((name) => name.endsWith(".enc")).sort();
+  const perFileTries = Number.isInteger(fileAttempts) && fileAttempts > 0 ? fileAttempts : 3;
   let copied = 0;
   let verified = 0;
+  let recovered = 0;
   const failures = [];
 
   for (const name of files) {
-    try {
-      const source = path.join(sourceDir, name);
-      const target = path.join(offsiteDir, name);
-      if (filesMatch(source, target)) {
-        verified += 1;
-        continue;
-      }
+    const source = path.join(sourceDir, name);
+    const target = path.join(offsiteDir, name);
+    let lastError;
 
-      const temp = `${target}.tmp-${process.pid}`;
+    for (let attempt = 1; attempt <= perFileTries; attempt += 1) {
       try {
-        fs.copyFileSync(source, temp);
-        fs.chmodSync(temp, 0o600);
-        if (!filesMatch(source, temp)) throw new Error(`verification failed for ${name}`);
-        fs.renameSync(temp, target);
-        copied += 1;
-      } finally {
-        fs.rmSync(temp, { force: true });
+        if (filesMatch(source, target)) {
+          verified += 1;
+          if (attempt > 1) recovered += 1;
+          lastError = undefined;
+          break;
+        }
+
+        const temp = `${target}.tmp-${process.pid}`;
+        try {
+          copyFile(source, temp);
+          fs.chmodSync(temp, 0o600);
+          if (!filesMatch(source, temp)) throw new Error(`verification failed for ${name}`);
+          fs.renameSync(temp, target);
+          copied += 1;
+          if (attempt > 1) recovered += 1;
+        } finally {
+          fs.rmSync(temp, { force: true });
+        }
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        // A damaged file or a wrong digest will not fix itself, so only a
+        // busy-mount error earns another attempt.
+        if (!isTransientOffsiteError(error) || attempt === perFileTries) break;
+        waitSync(Math.max(0, fileBackoffMs * attempt));
       }
-    } catch (error) {
-      failures.push({ name, code: error.code ?? error.name ?? "Error" });
+    }
+
+    if (lastError) {
+      failures.push({
+        name,
+        code: lastError.code ?? lastError.name ?? "Error",
+        transient: isTransientOffsiteError(lastError),
+      });
     }
   }
 
@@ -225,11 +287,15 @@ export function syncOffsiteOnce({ sourceDir = BACKUP_DIR, offsiteRoot = OFFSITE_
       `${failures.length} encrypted file(s) failed: ${failures.slice(0, 3).map((item) => `${item.name} (${item.code})`).join(", ")}`
     );
     error.code = "OFFSITE_FILE_FAILURE";
-    error.partial = { copied, verified, total: files.length, failed: failures.length };
+    error.partial = {
+      copied, verified, recovered, total: files.length,
+      failed: failures.length,
+      transient: failures.filter((item) => item.transient).length,
+    };
     throw error;
   }
 
-  return { copied, verified, total: files.length };
+  return { copied, verified, recovered, total: files.length };
 }
 
 /** Retry the complete offsite sync and return a heartbeat-safe result. */

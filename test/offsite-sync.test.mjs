@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { promoteWeeklyCopies, syncOffsite } from "../scripts/lib.mjs";
+import { promoteWeeklyCopies, syncOffsite, syncOffsiteOnce } from "../scripts/lib.mjs";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "church-offsite-test-"));
@@ -113,4 +113,63 @@ test("one weekly promotion failure does not block other weekly copies", () => {
   const result = promoteWeeklyCopies(f.sourceDir, "2026-08-10", "2026-W33");
   assert.equal(result.failures.length, 1);
   assert.equal(fs.readFileSync(path.join(f.sourceDir, "weekly-2026-W33-b.json.enc"), "utf8"), "b");
+});
+
+test("a busy Drive mount is retried per file and recovers without failing the run", () => {
+  const f = fixture();
+  fs.mkdirSync(f.offsiteRoot);
+  fs.writeFileSync(path.join(f.sourceDir, "daily-a.json.enc"), "daily-a.json.enc");
+
+  // Reproduces the 2026-08-31 fault: the File Provider mount reports macOS
+  // errno 11 twice while it materializes, then serves the file normally.
+  let calls = 0;
+  const copyFile = (source, target) => {
+    calls += 1;
+    if (calls <= 2) {
+      const error = new Error("copyfile failed");
+      error.code = "Unknown system error -11";
+      throw error;
+    }
+    fs.copyFileSync(source, target);
+  };
+
+  const waits = [];
+  const result = syncOffsiteOnce({
+    ...f, copyFile, fileBackoffMs: 5, waitSync: (ms) => waits.push(ms),
+  });
+
+  assert.equal(calls, 3, "the copy is attempted until it succeeds");
+  assert.deepEqual(waits, [5, 10], "backoff grows between attempts");
+  assert.equal(result.copied, 1);
+  assert.equal(result.recovered, 1, "the recovery is counted, not hidden");
+  assert.equal(fs.readFileSync(path.join(f.offsiteDir, "daily-a.json.enc"), "utf8"), "daily-a.json.enc");
+});
+
+test("a permanent copy error fails immediately without burning retries", () => {
+  const f = fixture();
+  fs.mkdirSync(f.offsiteRoot);
+  fs.writeFileSync(path.join(f.sourceDir, "daily-a.json.enc"), "daily-a.json.enc");
+
+  let calls = 0;
+  const copyFile = () => {
+    calls += 1;
+    const error = new Error("permission denied");
+    error.code = "EACCES";
+    throw error;
+  };
+
+  assert.throws(
+    () => syncOffsiteOnce({ ...f, copyFile, waitSync: () => {} }),
+    (error) => error.code === "OFFSITE_FILE_FAILURE" && error.partial.transient === 0
+  );
+  assert.equal(calls, 1, "a non-transient error is not retried");
+});
+
+test("a missing Drive mount still fails hard and is never treated as transient", () => {
+  const f = fixture();
+  // offsiteRoot deliberately not created.
+  assert.throws(
+    () => syncOffsiteOnce({ ...f, waitSync: () => {} }),
+    (error) => error.code === "DRIVE_UNAVAILABLE"
+  );
 });
