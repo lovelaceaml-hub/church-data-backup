@@ -48,6 +48,14 @@ function isThrowaway(schema, table) {
   return false;
 }
 
+const MOTHERS_LOVE_ROW_TABLES = new Set(["daily_aggregates", "settings"]);
+
+/** Return whether a table's row contents are outside the backup policy. */
+export function shouldSkipTableRows(schema, table) {
+  if (EXCLUDED_SCHEMAS.has(schema) || isThrowaway(schema, table)) return true;
+  return schema === "mothers_love" && !MOTHERS_LOVE_ROW_TABLES.has(table);
+}
+
 export function connect(url) {
   return postgres(url, {
     max: 1,
@@ -86,7 +94,7 @@ export async function dumpPostgres(sql) {
   let rowTotal = 0;
 
   for (const { table_schema: schema, table_name: table } of tableRows) {
-    if (EXCLUDED_SCHEMAS.has(schema) || isThrowaway(schema, table)) {
+    if (shouldSkipTableRows(schema, table)) {
       skipped.push(`${schema}.${table}`);
       continue;
     }

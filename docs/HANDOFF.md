@@ -28,3 +28,9 @@ Tests use temporary directories and synthetic encrypted-looking bytes. They do n
 ## Privacy and rollback
 
 Source records, encrypted backups, heartbeat details, and Keychain values remain outside Git. Reverting the Section 1 commit removes receipt publication but does not delete any local or Drive backup file. Reverting the Section 11 commit restores the prior offsite behavior; it does not delete any local or Drive backup file created while the new sync was active.
+
+## 2026-09-07 Mother's Love retention boundary
+
+The Supabase dump now supports the new `mothers_love` namespace in the shared database. It records row contents only for the exact `mothers_love.daily_aggregates` and `mothers_love.settings` tables. Every other table in that schema is recorded in the skipped list before any row query is attempted, so campaign recognitions, submissions, events, receipts, and future private tables do not enter a backup. Existing `public` and `auth` behavior is unchanged, including retention of account rows and exclusion of live session rows.
+
+DDL metadata remains captured for the namespace because it contains table structure and no row contents. The new policy was verified with synthetic tagged SQL mocks only. No real backup, provider, credential, or campaign record was accessed or changed.
