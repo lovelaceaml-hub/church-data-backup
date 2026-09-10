@@ -216,8 +216,10 @@ export function syncOffsiteOnce({
   sourceDir = BACKUP_DIR,
   offsiteRoot = OFFSITE_ROOT,
   offsiteDir = OFFSITE_DIR,
-  fileAttempts = Number(process.env.CHURCH_BACKUP_OFFSITE_FILE_ATTEMPTS ?? 3),
-  fileBackoffMs = Number(process.env.CHURCH_BACKUP_OFFSITE_FILE_BACKOFF_MS ?? 1_000),
+  // Default is one try plus three retries, so the last of the three waits
+  // (2, 4, 8 seconds) still runs before a file is counted as a failure.
+  fileAttempts = Number(process.env.CHURCH_BACKUP_OFFSITE_FILE_ATTEMPTS ?? 4),
+  fileBackoffMs = Number(process.env.CHURCH_BACKUP_OFFSITE_FILE_BACKOFF_MS ?? 2_000),
   waitSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
   // Injectable so a test can reproduce a busy mount. Production always uses
   // the real copy; a transient Drive error cannot be provoked on demand.
@@ -231,7 +233,7 @@ export function syncOffsiteOnce({
 
   fs.mkdirSync(offsiteDir, { recursive: true });
   const files = fs.readdirSync(sourceDir).filter((name) => name.endsWith(".enc")).sort();
-  const perFileTries = Number.isInteger(fileAttempts) && fileAttempts > 0 ? fileAttempts : 3;
+  const perFileTries = Number.isInteger(fileAttempts) && fileAttempts > 0 ? fileAttempts : 4;
   let copied = 0;
   let verified = 0;
   let recovered = 0;
@@ -269,7 +271,9 @@ export function syncOffsiteOnce({
         // A damaged file or a wrong digest will not fix itself, so only a
         // busy-mount error earns another attempt.
         if (!isTransientOffsiteError(error) || attempt === perFileTries) break;
-        waitSync(Math.max(0, fileBackoffMs * attempt));
+        // Doubling backoff: with the 2-second default the waits land on
+        // 2, 4, 8 seconds for the three retries.
+        waitSync(Math.max(0, fileBackoffMs * 2 ** (attempt - 1)));
       }
     }
 
@@ -279,6 +283,22 @@ export function syncOffsiteOnce({
         code: lastError.code ?? lastError.name ?? "Error",
         transient: isTransientOffsiteError(lastError),
       });
+    }
+  }
+
+  // A file that exhausted its per-file retries can still have landed on
+  // Drive by the time the whole sync finishes (a slow File Provider mount
+  // materializing minutes late, or catching up while later files were
+  // syncing). Re-check each failure once, after the loop, instead of
+  // retrying it again immediately: a match here means the file is actually
+  // fine and should not be reported as a failure.
+  for (let index = failures.length - 1; index >= 0; index -= 1) {
+    const failure = failures[index];
+    const source = path.join(sourceDir, failure.name);
+    const target = path.join(offsiteDir, failure.name);
+    if (filesMatch(source, target)) {
+      failures.splice(index, 1);
+      verified += 1;
     }
   }
 

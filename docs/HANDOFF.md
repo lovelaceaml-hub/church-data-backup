@@ -14,6 +14,12 @@ Each file is now attempted up to three times with a growing backoff, but only wh
 
 Full backup invocations re-enter under macOS's kernel-backed `/usr/bin/lockf` lock in the backup directory, so a scheduled run and a manual run cannot overwrite the same daily encrypted path concurrently. A second run waits for the first, and the kernel releases the lock if a process dies; the coordination file is retained only as a lock anchor. Receipt delivery reports the number of attempts actually made and the terminal HTTP/network reason.
 
+## 2026-09-10 Workflow Prune, doubling backoff and a post-loop re-check
+
+The transient busy-mount code set is unchanged: `EAGAIN`, `EBUSY`, `EDEADLK`, `EINTR`, `EIO`, `ENOTCONN`, `ETIMEDOUT`, plus the unmapped `Unknown system error -N` case, which is how Node reports errno -11 from the Drive mount. The default backoff now doubles from 2 seconds up to three retries (2, 4, 8 seconds) instead of growing linearly from 1 second, still tunable with the same two env vars.
+
+After the per-file loop finishes, each file still in `failures` gets one more `filesMatch` check against the real target before the run is scored. A late match (the mount finished materializing the file after its own retries were exhausted) is moved to `verified` and does not count as a failure. The thrown `OFFSITE_FILE_FAILURE` shape, `error.partial`, and the caller's pause/receipt behavior for a genuine failure are unchanged; see `test/offsite-retry.test.mjs`.
+
 ## Verify
 
 ```bash
