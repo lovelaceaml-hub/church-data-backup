@@ -5,7 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+// Must come before the lib.mjs import; see test/_isolate.mjs for why.
+import { TEST_ROOT as _TEST_ROOT } from "./_isolate.mjs";
+
 import {
+  BACKUP_DIR as LIB_BACKUP_DIR,
+  OFFSITE_DIR as LIB_OFFSITE_DIR,
+  OFFSITE_LEDGER as LIB_OFFSITE_LEDGER,
   canRotateBackups,
   errorTypeName,
   fileDigest,
@@ -18,6 +24,19 @@ import {
   syncOffsiteOnce,
   withTimeout,
 } from "../scripts/lib.mjs";
+
+for (const [name, value] of [
+  ["BACKUP_DIR", LIB_BACKUP_DIR],
+  ["OFFSITE_DIR", LIB_OFFSITE_DIR],
+  ["OFFSITE_LEDGER", LIB_OFFSITE_LEDGER],
+]) {
+  if (!path.resolve(value).startsWith(path.resolve(_TEST_ROOT))) {
+    throw new Error(
+      `REFUSING TO RUN: ${name} resolves to ${value}, outside the test root ${_TEST_ROOT}. ` +
+        "This suite must never touch the real church backup directory, the real Drive mirror, or the real ledger."
+    );
+  }
+}
 import {
   createReceipt,
   validateReceipt,

@@ -364,10 +364,17 @@ if (!DRY_RUN) {
           console.log(`\n  ok  Backup receipt delivered (${delivery.attempts} attempt${delivery.attempts === 1 ? "" : "s"})`);
         } else {
           receiptStatus = `missing delivery (${delivery.reason})`;
+          // A receipt that never reaches the endpoint must make the run red.
+          // Without this the heartbeat stays ok:true while the repair gate is
+          // blocked, which is the silent-failure shape this whole plan exists to
+          // remove. It matters now because RECEIPT_VERSION moved to 2 and the
+          // endpoint that accepts it is outside this repository.
+          failures.push(`backup receipt: ${delivery.reason}`);
           console.log(`\n  !! Backup receipt missing delivery (${delivery.reason}); the repair gate remains blocked.`);
         }
-      } catch {
+      } catch (err) {
         receiptStatus = "missing delivery (publisher error)";
+        failures.push(`backup receipt: ${errorTypeName(err)}`);
         console.log("\n  !! Backup receipt missing delivery (publisher error); the repair gate remains blocked.");
       }
     }
