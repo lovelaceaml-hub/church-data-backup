@@ -40,3 +40,22 @@ Source records, encrypted backups, heartbeat details, and Keychain values remain
 The Supabase dump now supports the new `mothers_love` namespace in the shared database. It records row contents only for the exact `mothers_love.daily_aggregates` and `mothers_love.settings` tables. Every other table in that schema is recorded in the skipped list before any row query is attempted, so campaign recognitions, submissions, events, receipts, and future private tables do not enter a backup. Existing `public` and `auth` behavior is unchanged, including retention of account rows and exclusion of live session rows.
 
 DDL metadata remains captured for the namespace because it contains table structure and no row contents. The new policy was verified with synthetic tagged SQL mocks only. No real backup, provider, credential, or campaign record was accessed or changed.
+
+## 2026-09-22 Offsite verification ledger, rotating slice, and rotation guard
+
+A verification ledger is maintained beside local backups at `/Users/anthony/Backups/church-data/.offsite-verified.json` (overridable via `CHURCH_BACKUP_VERIFIED_LEDGER` or `ledgerPath`). Each row stores the file name, size, SHA-256 digest, the Google Drive copy's mtime at verification time, and a verified-at timestamp. A ledger row may only ever be written from a genuine read of the destination file on Google Drive, never from source hashes or intermediate local buffers.
+
+To prevent background read bursts while guaranteeing ongoing verification:
+1. Nightly rotating read slice: instead of reading all offsite files at once, each nightly run picks at most `CHURCH_BACKUP_VERIFY_SLICE` destination files to re-read (default 12). Files with no ledger row at all are prioritized first, followed by files with the oldest `verifiedAt`. Expired rows are also subject to this cap so bootstrap days do not recreate bulk bursts.
+2. Rotation guard: local backup rotation runs only when `pending === 0` and every retained file's verification is within 30 days. While any file is pending initial verification or has a row older than 30 days, local rotation stays paused.
+3. Honest receipt: backup receipts carry `verifiedByRead`, `verifiedByLedger`, and `pending` counts, and set `verified: false` whenever any file is pending offsite read.
+4. Crash and concurrency safety: ledger updates are written atomically using temp-file fsync and rename, merging with the latest disk ledger state. Corrupt ledgers are treated as empty, and stale `*.tmp-*` files older than one day are swept on startup.
+5. Deep verification: the manual `node scripts/backup.mjs --deep-verify` flag ignores the slice cap and re-reads all offsite files under the kernel lock.
+6. Bounded post-loop re-check: bounded strictly to the handful of files that actually failed during their per-file copy attempts, catching late-landing writes from File Provider mounts without reading unfailed destinations outside the slice. Any read failure during this re-check (such as errno 11) leaves the file failed.
+
+## 2026-09-22 Review round 1: incremental ledger persistence and heartbeat crash protection
+
+1. Incremental ledger persistence: ledger rows are now persisted immediately to disk via `saveLedgerAtomic` after each individual successful read or copy (in Phase 1 copy, Phase 2 re-copy, Phase 2 read match, and post-loop re-check). If a later read hangs or the job is terminated mid-slice, all previously verified files in that run remain safely recorded on disk, preventing starvation and allowing bootstrap convergence across runs.
+2. Pre-offsite heartbeat: an `ok: false` heartbeat line (`"offsite phase started"`) is written immediately before the offsite phase begins. If the offsite leg encounters a kernel-level hang or unexpected stall, Watchman sees a visible failed run rather than silent disappearance. The completion heartbeat overwrites this line upon completion.
+3. Fatal error handlers: `process.on('uncaughtException')` and `process.on('unhandledRejection')` handlers write an `ok: false` heartbeat recording only the error type name (never messages, paths, or file names, avoiding credential or private data leakage) and exit non-zero.
+4. Hard offsite timeout: the offsite phase is wrapped in a hard timeout defaulting to 30 minutes, overridable by `CHURCH_BACKUP_OFFSITE_TIMEOUT_MS`. On timeout, the job writes an `ok: false` heartbeat (`"offsite phase timed out"`), leaves rotation paused, and exits non-zero.

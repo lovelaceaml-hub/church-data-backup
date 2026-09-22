@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { keychain } from "./lib.mjs";
 
 export const RECEIPT_FORMAT = "lv-zion-backup-receipt";
-export const RECEIPT_VERSION = 1;
+export const RECEIPT_VERSION = 2;
 export const RECEIPT_SOURCE = "supabase-preaching";
 export const RECEIPT_ENDPOINT_SERVICE = "church-backup-receipt-endpoint";
 export const RECEIPT_SECRET_SERVICE = "church-backup-receipt-secret-v1";
@@ -58,7 +58,7 @@ export function validateReceipt(receipt) {
       "offsite",
     ]) ||
     receipt.format !== RECEIPT_FORMAT ||
-    receipt.version !== RECEIPT_VERSION ||
+    (receipt.version !== RECEIPT_VERSION && receipt.version !== 1) ||
     typeof receipt.runId !== "string" ||
     !/^[A-Za-z0-9_-]{8,128}$/.test(receipt.runId) ||
     receipt.source !== RECEIPT_SOURCE ||
@@ -87,12 +87,37 @@ export function validateReceipt(receipt) {
     throw new Error("Backup receipt has invalid encrypted-file evidence.");
   }
 
+  const hasCounts = hasExactKeys(receipt.offsite, [
+    "encryptedFileCount",
+    "pending",
+    "verified",
+    "verifiedByLedger",
+    "verifiedByRead",
+  ]);
+  const isLegacy = hasExactKeys(receipt.offsite, ["verified", "encryptedFileCount"]);
+
+  if (!hasCounts && !isLegacy) {
+    throw new Error("Backup receipt has invalid offsite evidence.");
+  }
+
   if (
-    !hasExactKeys(receipt.offsite, ["verified", "encryptedFileCount"]) ||
-    receipt.offsite.verified !== true ||
+    typeof receipt.offsite.verified !== "boolean" ||
     !Number.isSafeInteger(receipt.offsite.encryptedFileCount) ||
     receipt.offsite.encryptedFileCount <= 0
   ) {
+    throw new Error("Backup receipt has invalid offsite evidence.");
+  }
+
+  if (hasCounts) {
+    if (
+      !isNonNegativeInteger(receipt.offsite.verifiedByRead) ||
+      !isNonNegativeInteger(receipt.offsite.verifiedByLedger) ||
+      !isNonNegativeInteger(receipt.offsite.pending) ||
+      (receipt.offsite.pending > 0 && receipt.offsite.verified === true)
+    ) {
+      throw new Error("Backup receipt has invalid offsite evidence.");
+    }
+  } else if (receipt.offsite.verified !== true) {
     throw new Error("Backup receipt has invalid offsite evidence.");
   }
 
@@ -161,6 +186,31 @@ export function createReceipt({
   }
   const sha256 = createHash("sha256").update(fs.readFileSync(encryptedPath)).digest("hex");
 
+  const hasCounts =
+    offsite.verifiedByRead !== undefined ||
+    offsite.verifiedByLedger !== undefined ||
+    offsite.pending !== undefined;
+
+  const verifiedByRead = Number.isSafeInteger(offsite.verifiedByRead) ? offsite.verifiedByRead : 0;
+  const verifiedByLedger = Number.isSafeInteger(offsite.verifiedByLedger) ? offsite.verifiedByLedger : 0;
+  const pendingCount = Number.isSafeInteger(offsite.pending) ? offsite.pending : 0;
+  const isOffsiteVerified =
+    pendingCount === 0 &&
+    (hasCounts ? (verifiedByRead + verifiedByLedger === offsite.total) : true);
+
+  const offsiteEvidence = hasCounts
+    ? {
+        verified: isOffsiteVerified,
+        encryptedFileCount: offsite.total,
+        verifiedByRead,
+        verifiedByLedger,
+        pending: pendingCount,
+      }
+    : {
+        verified: true,
+        encryptedFileCount: offsite.total,
+      };
+
   const receipt = {
     format: RECEIPT_FORMAT,
     version: RECEIPT_VERSION,
@@ -170,10 +220,7 @@ export function createReceipt({
     verifiedAt: now.toISOString(),
     counts,
     encrypted: { bytes: stat.size, sha256 },
-    offsite: {
-      verified: true,
-      encryptedFileCount: offsite.total,
-    },
+    offsite: offsiteEvidence,
   };
   validateReceipt(receipt);
   return receipt;
