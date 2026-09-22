@@ -24,8 +24,10 @@ import {
   BACKUP_DIR,
   KEEP_DAILY,
   KEEP_WEEKLY,
+  canRotateBackups,
   encryptTo,
   ensureBackupDir,
+  errorTypeName,
   heartbeat,
   isoWeek,
   keychain,
@@ -33,6 +35,7 @@ import {
   promoteWeeklyCopies,
   rotate,
   syncOffsite,
+  withTimeout,
 } from "./lib.mjs";
 import { accessToken, dumpFirestore } from "./firestore.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
@@ -45,6 +48,23 @@ import {
 } from "./receipt.mjs";
 
 const DRY_RUN = process.argv.includes("--dry-run");
+const DEEP_VERIFY = process.argv.includes("--deep-verify");
+
+export function handleFatalError(err) {
+  heartbeat(false, errorTypeName(err));
+  process.exit(1);
+}
+
+process.on("uncaughtException", handleFatalError);
+process.on("unhandledRejection", handleFatalError);
+
+if (process.env.CHURCH_BACKUP_TEST_CRASH === "uncaught") {
+  throw new TypeError("synthetic test crash");
+}
+if (process.env.CHURCH_BACKUP_TEST_CRASH === "rejection") {
+  Promise.reject(new RangeError("synthetic test rejection"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
 
 const FIRESTORE_PROJECTS = [
   { project: "lv-zion-duties", app: "Worship duties + New Song" },
@@ -91,6 +111,7 @@ const failures = [];
 const pending = [];
 let preachingBackup;
 let receiptStatus = "not emitted";
+let offsite;
 
 /**
  * Three outcomes, not two.
@@ -284,15 +305,43 @@ if (!DRY_RUN) {
     }
   }
 
-  const offsite = await syncOffsite();
+  if (DEEP_VERIFY) {
+    console.log("\n  .. Deep verification enabled: re-reading all offsite copies from Google Drive.");
+  }
+
+  heartbeat(false, "offsite phase started");
+
+  const OFFSITE_TIMEOUT_MS = Number(
+    process.env.CHURCH_BACKUP_OFFSITE_TIMEOUT_MS ?? 30 * 60 * 1000
+  );
+
+  try {
+    offsite = await withTimeout(syncOffsite({ deepVerify: DEEP_VERIFY }), OFFSITE_TIMEOUT_MS);
+  } catch (err) {
+    if (err?.code === "OFFSITE_TIMEOUT") {
+      heartbeat(false, "offsite phase timed out");
+      console.error("\n  !! Offsite phase timed out; local rotation paused.");
+      process.exit(1);
+    }
+    throw err;
+  }
   if (!offsite.ok) {
     failures.push(`offsite: ${offsite.error}`);
     receiptStatus = "not emitted (offsite sync not verified)";
-    console.log(`\n  !! Google Drive copy failed after ${offsite.attempts} attempts — ${offsite.error}`);
+    console.log(`\n  !! Google Drive copy failed after ${offsite.attempts} attempts: ${offsite.error}`);
     console.log("     Local encrypted backups were kept, and local rotation is paused until Drive catches up.");
     console.log("     Backup receipt not emitted because the complete encrypted offsite sync did not finish.");
   } else {
-    console.log(`\n  ok  Google Drive verified ${offsite.total} encrypted file(s) (${offsite.copied} copied, ${offsite.verified} already matched)`);
+    console.log(
+      `\n  ok  Google Drive verified ${offsite.total} encrypted file(s) (` +
+        `${offsite.copied} copied, ` +
+        `${offsite.verifiedByRead ?? 0} read this run, ` +
+        `${offsite.verifiedByLedger ?? 0} verified by ledger, ` +
+        `${offsite.pending ?? 0} pending)`
+    );
+    if (offsite.ledgerCorrupt) {
+      console.log("     Offsite ledger was unparseable: treated as empty and re-verified all files.");
+    }
 
     const allSourcesComplete = failures.length === 0 && pending.length === 0;
     if (!isCompleteVerifiedRun({ sourceBackup: preachingBackup, allSourcesComplete, offsite })) {
@@ -324,16 +373,24 @@ if (!DRY_RUN) {
     }
 
     // Only age out local history after Drive has caught up successfully.
-    let deleted = 0;
-    for (const source of [...FIRESTORE_PROJECTS.map((f) => f.project), ...SUPABASE_DBS.map((d) => d.name)]) {
-      deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY).deleted;
-      deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY).deleted;
+    // Rotation guard: run only when pending === 0 and all files are within 30 days.
+    if (!canRotateBackups(offsite)) {
+      const reasons = [];
+      if ((offsite.pending ?? 0) > 0) reasons.push(`${offsite.pending} file(s) pending offsite read`);
+      if ((offsite.expired ?? 0) > 0) reasons.push(`${offsite.expired} file(s) with verification older than 30 days`);
+      console.log(`\n  .. Local rotation paused until offsite verification catches up (${reasons.join(", ")}).`);
+    } else {
+      let deleted = 0;
+      for (const source of [...FIRESTORE_PROJECTS.map((f) => f.project), ...SUPABASE_DBS.map((d) => d.name)]) {
+        deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY).deleted;
+        deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY).deleted;
+      }
+      for (const source of SQLITE_DBS.map((d) => d.name)) {
+        deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, ".sqlite.enc").deleted;
+        deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, ".sqlite.enc").deleted;
+      }
+      if (deleted) console.log(`\nRotated out ${deleted} expired backup file(s).`);
     }
-    for (const source of SQLITE_DBS.map((d) => d.name)) {
-      deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, ".sqlite.enc").deleted;
-      deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, ".sqlite.enc").deleted;
-    }
-    if (deleted) console.log(`\nRotated out ${deleted} expired backup file(s).`);
   }
 }
 
@@ -343,10 +400,11 @@ const total = results.length;
 const parts = [`${ok}/${total} sources backed up`];
 if (pending.length) parts.push(`${pending.length} awaiting setup (${pending.join(", ")})`);
 if (failures.length) parts.push(`FAILED: ${failures.join("; ")}`);
+if (offsite?.ledgerCorrupt) parts.push("offsite ledger unparseable (treated as empty)");
 if (!DRY_RUN) parts.push(`backup receipt: ${receiptStatus}`);
 const detail = parts.join(" · ");
 
-console.log(`\n${failures.length ? "FAILED" : pending.length ? "OK (setup incomplete)" : "Complete"} — ${detail}`);
+console.log(`\n${failures.length ? "FAILED" : pending.length ? "OK (setup incomplete)" : "Complete"}: ${detail}`);
 if (pending.length && !failures.length) {
   console.log("Nothing is wrong; two sources have not been connected yet. See docs/SETUP-GUIDE.md.");
 }
