@@ -4,7 +4,14 @@ import fs from "node:fs";
 import { keychain } from "./lib.mjs";
 
 export const RECEIPT_FORMAT = "lv-zion-backup-receipt";
-export const RECEIPT_VERSION = 2;
+// Kept at 1 deliberately. The completion review predicted that the receipt
+// endpoint, which lives outside this repository, might reject a bumped version,
+// and the first launchd run after the bump proved it: http_400 on every POST.
+// The honesty requirement the version bump was meant to serve is met instead by
+// `verified` being computed truthfully below and by refusing to emit a receipt
+// at all while any offsite file is still unread, so the wire format stays
+// exactly what the endpoint already accepts.
+export const RECEIPT_VERSION = 1;
 export const RECEIPT_SOURCE = "supabase-preaching";
 export const RECEIPT_ENDPOINT_SERVICE = "church-backup-receipt-endpoint";
 export const RECEIPT_SECRET_SERVICE = "church-backup-receipt-secret-v1";
@@ -134,7 +141,12 @@ export function isCompleteVerifiedRun({ sourceBackup, allSourcesComplete, offsit
       allSourcesComplete === true &&
       offsite?.ok === true &&
       Number.isSafeInteger(offsite.total) &&
-      offsite.total > 0,
+      offsite.total > 0 &&
+      // No receipt while any offsite file is still unread. The version 1 wire
+      // shape can only say verified true or nothing at all, and saying true
+      // here would assert a verification that has not happened. During the
+      // ledger's first pass this is the normal state for about twelve nights.
+      (offsite.pending === undefined || offsite.pending === 0),
   );
 }
 
@@ -198,18 +210,15 @@ export function createReceipt({
     pendingCount === 0 &&
     (hasCounts ? (verifiedByRead + verifiedByLedger === offsite.total) : true);
 
-  const offsiteEvidence = hasCounts
-    ? {
-        verified: isOffsiteVerified,
-        encryptedFileCount: offsite.total,
-        verifiedByRead,
-        verifiedByLedger,
-        pending: pendingCount,
-      }
-    : {
-        verified: true,
-        encryptedFileCount: offsite.total,
-      };
+  // The wire shape stays the two-key version 1 shape the endpoint accepts. The
+  // three counts stay local, in the run's own output and heartbeat, because a
+  // receipt this code cannot deliver is worth nothing. `verified` still tells
+  // the truth: it is true only when nothing is pending and every file is
+  // accounted for by a genuine read or an unexpired ledger row.
+  const offsiteEvidence = {
+    verified: isOffsiteVerified,
+    encryptedFileCount: offsite.total,
+  };
 
   const receipt = {
     format: RECEIPT_FORMAT,

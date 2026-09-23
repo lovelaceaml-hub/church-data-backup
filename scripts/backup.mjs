@@ -345,7 +345,10 @@ if (!DRY_RUN) {
 
     const allSourcesComplete = failures.length === 0 && pending.length === 0;
     if (!isCompleteVerifiedRun({ sourceBackup: preachingBackup, allSourcesComplete, offsite })) {
-      receiptStatus = "not emitted (backup incomplete)";
+      receiptStatus =
+        offsite?.ok === true && Number.isSafeInteger(offsite.pending) && offsite.pending > 0
+          ? `not emitted (offsite verification catching up, ${offsite.pending} file(s) still unread)`
+          : "not emitted (backup incomplete)";
       console.log("     Backup receipt not emitted because the complete source set or Preaching snapshot was not verified.");
     } else {
       try {

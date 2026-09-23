@@ -39,6 +39,7 @@ for (const [name, value] of [
 }
 import {
   createReceipt,
+  isCompleteVerifiedRun,
   validateReceipt,
   RECEIPT_VERSION,
 } from "../scripts/receipt.mjs";
@@ -788,65 +789,85 @@ test("a ledger row whose destination file is gone forces a re-copy", () => {
   assert.equal(ledger[name].sha256, fileDigest(sourcePath));
 });
 
-test("the receipt reports the three counts and does not claim verified: true when pending > 0", () => {
+test("no receipt is emitted while any offsite file is still unread", () => {
+  // This replaced a test that asserted the receipt carries verifiedByRead,
+  // verifiedByLedger and pending. Those fields shipped as receipt version 2,
+  // and the first launchd run after the bump proved the endpoint rejects
+  // version 2 with http_400 on every POST. The endpoint is outside this
+  // repository, so the wire format went back to the two-key version 1 shape it
+  // already accepts, and the honesty the counts were meant to provide now comes
+  // from two places instead: `verified` is computed truthfully, and no receipt
+  // is created at all while anything is pending, because a version 1 receipt
+  // can only say verified true.
+  assert.equal(
+    isCompleteVerifiedRun({
+      sourceBackup: { source: "supabase-preaching" },
+      allSourcesComplete: true,
+      offsite: { ok: true, total: 50, pending: 38 },
+    }),
+    false,
+    "a run with unread offsite files must not produce a receipt"
+  );
+
+  assert.equal(
+    isCompleteVerifiedRun({
+      sourceBackup: { source: "supabase-preaching" },
+      allSourcesComplete: true,
+      offsite: { ok: true, total: 50, pending: 0 },
+    }),
+    true,
+    "a run with nothing pending may produce a receipt"
+  );
+});
+
+test("an emitted receipt keeps the version 1 wire shape the endpoint accepts", () => {
   const f = fixture();
   const encryptedPath = path.join(f.sourceDir, "daily-supabase-preaching.json.enc");
   fs.writeFileSync(encryptedPath, Buffer.from("preaching-enc-bytes"));
 
-  // When pending > 0, receipt must set verified: false
-  const receiptWithPending = createReceipt({
-    runId: "run-test-pending-1",
+  const receipt = createReceipt({
+    runId: "run-test-complete-1",
     completedAt: "2026-09-22T12:00:00.000Z",
     snapshot: { tables: 10, rows: 100, skipped: 0 },
     sourceBackup: { source: "supabase-preaching" },
     allSourcesComplete: true,
     encryptedPath,
-    offsite: {
-      ok: true,
-      total: 50,
-      verifiedByRead: 12,
-      verifiedByLedger: 0,
-      pending: 38,
-    },
+    offsite: { ok: true, total: 50, verifiedByRead: 12, verifiedByLedger: 38, pending: 0 },
     now: new Date("2026-09-22T12:00:05.000Z"),
   });
 
-  validateReceipt(receiptWithPending);
-  assert.equal(receiptWithPending.version, RECEIPT_VERSION);
-  assert.equal(receiptWithPending.offsite.verified, false, "verified must be false when pending > 0");
-  assert.equal(receiptWithPending.offsite.encryptedFileCount, 50);
-  assert.equal(receiptWithPending.offsite.verifiedByRead, 12);
-  assert.equal(receiptWithPending.offsite.verifiedByLedger, 0);
-  assert.equal(receiptWithPending.offsite.pending, 38);
+  validateReceipt(receipt);
+  assert.equal(receipt.version, 1, "the wire version must stay 1");
+  assert.deepEqual(
+    Object.keys(receipt.offsite).sort(),
+    ["encryptedFileCount", "verified"],
+    "the offsite block must carry exactly the two keys the endpoint expects"
+  );
+  assert.equal(receipt.offsite.verified, true);
+  assert.equal(receipt.offsite.encryptedFileCount, 50);
+});
 
-  // When pending is 0 and all files accounted for, verified is true
-  const receiptCaughtUp = createReceipt({
-    runId: "run-test-pending-2",
-    completedAt: "2026-09-22T12:00:00.000Z",
-    snapshot: { tables: 10, rows: 100, skipped: 0 },
-    sourceBackup: { source: "supabase-preaching" },
-    allSourcesComplete: true,
-    encryptedPath,
-    offsite: {
-      ok: true,
-      total: 50,
-      verifiedByRead: 12,
-      verifiedByLedger: 38,
-      pending: 0,
-    },
-    now: new Date("2026-09-22T12:00:05.000Z"),
-  });
+test("verified is false, not true, when the counts do not account for every file", () => {
+  const f = fixture();
+  const encryptedPath = path.join(f.sourceDir, "daily-supabase-preaching.json.enc");
+  fs.writeFileSync(encryptedPath, Buffer.from("preaching-enc-bytes"));
 
-  validateReceipt(receiptCaughtUp);
-  assert.equal(receiptCaughtUp.offsite.verified, true);
-  assert.equal(receiptCaughtUp.offsite.pending, 0);
-
-  // Assert validateReceipt rejects a forged receipt that claims verified: true when pending > 0
-  const forgedReceipt = JSON.parse(JSON.stringify(receiptWithPending));
-  forgedReceipt.offsite.verified = true;
+  // pending is 0 but the reads do not add up to the total: verified must not
+  // claim success, and validateReceipt must reject the receipt outright rather
+  // than let a false claim reach the endpoint.
   assert.throws(
-    () => validateReceipt(forgedReceipt),
-    /invalid offsite evidence/
+    () =>
+      createReceipt({
+        runId: "run-test-shortfall-1",
+        completedAt: "2026-09-22T12:00:00.000Z",
+        snapshot: { tables: 10, rows: 100, skipped: 0 },
+        sourceBackup: { source: "supabase-preaching" },
+        allSourcesComplete: true,
+        encryptedPath,
+        offsite: { ok: true, total: 50, verifiedByRead: 12, verifiedByLedger: 0, pending: 0 },
+        now: new Date("2026-09-22T12:00:05.000Z"),
+      }),
+    /offsite evidence/
   );
 });
 
