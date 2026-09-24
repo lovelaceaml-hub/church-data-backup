@@ -33,7 +33,7 @@ export const OFFSITE_ROOT = process.env.CHURCH_BACKUP_OFFSITE_ROOT ?? storagePat
   path.join(HOME, "Google Drive", "My Drive"),
 );
 export const OFFSITE_DIR =
-  process.env.CHURCH_BACKUP_OFFSITE ?? path.join(OFFSITE_ROOT, "Backups", "church-data");
+  process.env.CHURCH_BACKUP_OFFSITE ?? path.join(OFFSITE_ROOT, "Automation", "Backups", "church-data");
 export const DEFAULT_OFFSITE_LEDGER = path.join(BACKUP_DIR, ".offsite-verified.json");
 export const OFFSITE_LEDGER =
   process.env.CHURCH_BACKUP_VERIFIED_LEDGER ?? DEFAULT_OFFSITE_LEDGER;
