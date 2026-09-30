@@ -11,8 +11,7 @@ it on this Mac, and puts a second copy in your Google Drive. You do not have to 
 | Morning Prayer Gathering | The schedule, members and sign-ups |
 | Study Rooms | Bookings and the private notes only admins can see |
 | Exhibition Tours | Tours, exhibitions and bookings |
-| Bible Study Tracker · Academy Quiz · Family Budget | Contacts, all quiz work, household finances — *and everyone's logins* |
-| Preaching Partner | Partner assignments, locations and sign-ups |
+| LV Zion database (LV Zion app, LV Mission, Mother's Love, Bible Study Tracker, Academy Quiz) | Partner assignments, locations, sign-ups, contacts, all quiz work — *and everyone's logins* |
 
 The last two are Supabase databases on the free plan, which takes **no backups at all**. If a
 table were dropped there, the data would simply be gone.

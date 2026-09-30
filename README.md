@@ -36,8 +36,9 @@ retained encrypted file before rotation resumes.
 | Study Rooms | Encrypted backup — 5 collections, 194 documents | Readability verified; prior isolated rehearsal: 129/129, cleaned up |
 | Exhibition Tours | Encrypted backup — 4 collections, 10 documents | Readability verified; prior isolated rehearsal: 10/10, byte-identical |
 | Personal Plaud (transcripts, to-dos, memories) | Encrypted backup — 23 tables, 4,742 rows | Readability verified; prior isolated rehearsal: byte-identical, integrity-checked |
-| Bible Study Tracker · Academy Quiz · Family Budget | Encrypted backup — 54 tables, 3,771 rows (85 policy-skipped) | Readability verified; no destructive restore run |
-| Preaching Partner | Encrypted backup — 489 tables, 9,015 rows (82 policy-skipped) | Readability verified; prior isolated restore rehearsal retained |
+| LV Zion database (LV Zion app, LV Mission, Mother's Love, Bible Study Tracker, Academy Quiz) | Encrypted backup — 489 tables, 9,015 rows (82 policy-skipped) | Readability verified; prior isolated restore rehearsal retained |
+
+On September 30, 2026 the old shared Supabase database (Bible Study Tracker, Academy Quiz and Family Budget) was deleted. The Tracker and Quiz moved into the LV Zion database above, and Family Budget was retired, so nightly runs now back up six sources. The table figures are from the August verification.
 
 ## Everyday commands
 

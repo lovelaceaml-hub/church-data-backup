@@ -27,21 +27,18 @@ whole point is that it survives the Mac.
 
 ---
 
-## Step 2 — Review the completed seven-source check
+## Step 2 — Review the source check
 
-The shared Supabase database is configured in the account-scoped Keychain entry
-`church-backup-db-url-shared`; the August 10 encrypted run reached it along with all four Firestore
-projects, Preaching Partner, and Personal Plaud. No database password needs to be pasted into this
+Since September 30, 2026 there are six sources: the four Firestore projects, the LV Zion Supabase
+database (`lv-preaching`, Keychain entry `church-backup-db-url-preaching`, which now also holds the
+Bible Study Tracker and Academy Quiz), and Personal Plaud. The old shared database and its Keychain
+entry `church-backup-db-url-shared` are no longer used; that project was deleted. No database password needs to be pasted into this
 repo or a command line. The run and verifier are complete; the fallback instructions below are
 only for a future reconfiguration.
 
-> Why not use the password already on this Mac? There is one, but it belongs to a limited
-> `family_budget_app` account that cannot see the Academy Quiz or the login tables. Backing up
-> through it would produce a backup that looks fine and is quietly missing most of your data.
-
 ### If the dry-run ever says “awaiting setup” again
 
-**Project A — the shared database** (Bible Study Tracker + Academy Quiz + Family Budget)
+**The LV Zion database** (`lv-preaching`)
 
 1. Go to **supabase.com** and open the project.
 2. Click the **Connect** button at the top (or *Project Settings → Database*).
@@ -53,9 +50,9 @@ only for a future reconfiguration.
    hide what you type** — nothing is echoed to the screen, saved to a file, or put in your
    command history.
 
-Project A (shared):
+LV Zion database:
 ```bash
-security add-generic-password -U -a "$USER" -s church-backup-db-url-shared -w
+security add-generic-password -U -a "$USER" -s church-backup-db-url-preaching -w
 ```
 
 Paste the connection string at the prompt and press Return. It asks twice to confirm.
@@ -66,8 +63,8 @@ Paste the connection string at the prompt and press Return. It asks twice to con
 cd ~/Projects/church-data-backup && npm run backup:dry
 ```
 
-All seven lines should say `ok`. If one says `awaiting setup` after a future
-Keychain change, repeat the shared-database steps above. If one says the string
+All six lines should say `ok`. If one says `awaiting setup` after a future
+Keychain change, repeat the database steps above. If one says the string
 is "the direct db.* host", you copied the wrong one — go back and pick
 **Session pooler**.
 

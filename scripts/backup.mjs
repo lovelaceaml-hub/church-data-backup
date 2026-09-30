@@ -11,8 +11,8 @@
  *     independently and the run reports partial success, so a missing Supabase
  *     credential still leaves you with four backed-up Firestore databases.
  *   - Every run writes a heartbeat, success or failure, so the Watchman
- *     notices a missed night. The Family Budget backup does not do this, and
- *     that is exactly why nobody noticed it skip July 23 2026.
+ *     notices a missed night. The old Family Budget backup did not do this,
+ *     and that is exactly why nobody noticed it skip July 23 2026.
  *   - Nothing unencrypted is ever written to disk.
  */
 import { spawnSync } from "node:child_process";
@@ -75,20 +75,15 @@ const FIRESTORE_PROJECTS = [
 
 /**
  * Each Supabase database and where its connection string lives in the Keychain.
- * `shared` holds three apps in separate Postgres schemas: public (Bible Study
- * Tracker), quiz (Academy Quiz) and budget (Family Budget).
+ * The old shared "Preaching" project (supabase-shared) was deleted on
+ * 2026-09-30: Bible Study Tracker and Academy Quiz moved into lv-preaching,
+ * and Family Budget was retired.
  */
 const SUPABASE_DBS = [
   {
-    name: "supabase-shared",
-    ref: "hbhkvdbexlewjepwpzhz",
-    app: "Bible Study Tracker + Academy Quiz + Family Budget",
-    keychainService: "church-backup-db-url-shared",
-  },
-  {
     name: "supabase-preaching",
     ref: "cvuwdlmlukepwfffpgdu",
-    app: "Preaching Partner",
+    app: "LV Zion app + LV Mission + Mother's Love + Bible Study Tracker + Academy Quiz",
     keychainService: "church-backup-db-url-preaching",
   },
 ];
