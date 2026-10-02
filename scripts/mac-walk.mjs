@@ -146,6 +146,19 @@ export function expandSource(home, source) {
     const next = [];
     for (const base of matches) {
       if (part.includes("*")) {
+        // Never list a folder reached through a symlink: hand back the
+        // unexpanded path instead, which walkSet then refuses as
+        // SOURCE_THROUGH_SYMLINK (Section 2 review).
+        let throughLink = false;
+        const segments = base ? base.split("/") : [];
+        for (let i = 1; i <= segments.length; i += 1) {
+          try {
+            if (fs.lstatSync(path.join(home, ...segments.slice(0, i))).isSymbolicLink()) throughLink = true;
+          } catch {
+            throughLink = true;
+          }
+        }
+        if (throughLink) return [source];
         let names = [];
         try {
           names = fs.readdirSync(path.join(home, base));

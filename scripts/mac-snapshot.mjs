@@ -86,15 +86,18 @@ function writeManifest(outDir, dataName, manifest, pass) {
 
 /**
  * Run a command as a killable child, collecting stdout as a Buffer (with a
- * byte cap, Lane 0 finding 17) and stderr as text.
+ * byte cap, Lane 0 finding 17) and stderr as text. The child gets its own
+ * process group, so a deadline or abort kills everything it started (git's
+ * helpers, lockf's command), and the promise settles only after it has exited.
  */
 export function runCapture(command, args, { input, cwd, env, timeoutMs = 10 * 60 * 1000, signal, maxBytes = 64 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, env: env ?? process.env, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    const child = spawn(command, args, { cwd, env: env ?? process.env, detached: true, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
     const chunks = [];
     let bytes = 0;
     let stderr = "";
     let settled = false;
+    let killedWith = null;
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
@@ -103,8 +106,9 @@ export function runCapture(command, args, { input, cwd, env, timeoutMs = 10 * 60
       fn(value);
     };
     const kill = (code, message) => {
-      child.kill("SIGKILL");
-      finish(reject, Object.assign(new Error(message), { code }));
+      if (killedWith) return;
+      killedWith = Object.assign(new Error(message), { code });
+      killGroup(child);
     };
     const timer = setTimeout(() => kill("TIMEOUT", `${path.basename(command)} timed out`), timeoutMs);
     const onAbort = () => kill("ABORT_ERR", `${path.basename(command)} aborted`);
@@ -117,12 +121,24 @@ export function runCapture(command, args, { input, cwd, env, timeoutMs = 10 * 60
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => { if (stderr.length < 4000) stderr += chunk; });
     child.on("error", (error) => finish(reject, error));
-    child.on("close", (code) => finish(resolve, { code, stdout: Buffer.concat(chunks), stderr }));
+    child.on("close", (code) => {
+      if (killedWith) finish(reject, killedWith);
+      else finish(resolve, { code, stdout: Buffer.concat(chunks), stderr });
+    });
     if (input !== undefined) {
       child.stdin.on("error", () => {});
       child.stdin.end(input);
     }
   });
+}
+
+/** Kill a child started with `detached: true` together with its whole process group. */
+export function killGroup(child) {
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    child.kill("SIGKILL");
+  }
 }
 
 // ------------------------------------------------------------- tar writer
@@ -199,6 +215,29 @@ const READ_CHUNK = 1024 * 1024;
 const MAX_REREADS = 3;
 
 /**
+ * Opens without following a symlink and checks the opened file is the one
+ * just stat-checked (same device and inode, still a regular file), so a
+ * file swapped for a link between the check and the read can never put
+ * bytes from elsewhere into the archive (Section 3 review). Returns null when
+ * the file is gone or swapped; nothing has been written for it yet.
+ */
+export async function openNoFollow(readFrom, declared) {
+  let handle;
+  try {
+    handle = await fs.promises.open(readFrom, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (error) {
+    if (["ENOENT", "ELOOP", "EMLINK"].includes(error.code)) return null;
+    throw error;
+  }
+  const opened = await handle.stat();
+  if (!opened.isFile() || opened.ino !== declared.ino || opened.dev !== declared.dev) {
+    await handle.close();
+    return null;
+  }
+  return handle;
+}
+
+/**
  * The tar stream for a list of entries. `stats` is filled in as the stream is
  * consumed: vanished (gone before it could be read), changedDuringRead (stat
  * differed around the read at least once), unstable (still changing after
@@ -209,12 +248,11 @@ const MAX_REREADS = 3;
  * temp snapshot of a live database inside a tar set).
  */
 export function tarStream(items, { home, sources = new Map(), signal, stats }) {
-  Object.assign(stats, { vanished: [], changedDuringRead: [], unstable: [], entries: new Map(), tarEntries: 0 });
+  Object.assign(stats, { vanished: [], changedDuringRead: [], unstable: [], torn: [], entries: new Map(), tarEntries: 0 });
 
-  async function* emitFile(rel, declared, readFrom) {
+  async function* emitFile(rel, declared, handle) {
     yield tarHeader({ name: rel, mode: declared.mode, size: declared.size, mtimeMs: declared.mtimeMs, type: "0" });
     stats.tarEntries += 1;
-    const handle = await fs.promises.open(readFrom, "r");
     let written = 0;
     try {
       while (written < declared.size) {
@@ -248,7 +286,9 @@ export function tarStream(items, { home, sources = new Map(), signal, stats }) {
       before = fs.lstatSync(abs);
     } catch (error) {
       if (error.code === "ENOENT") {
-        stats.vanished.push(rel);
+        // Gone before a re-read: the earlier copy in the archive may be torn.
+        if (retries > 0) stats.torn.push(rel);
+        else stats.vanished.push(rel);
         return { stable: true };
       }
       throw error;
@@ -268,7 +308,15 @@ export function tarStream(items, { home, sources = new Map(), signal, stats }) {
       return { stable: true };
     }
     if (!before.isFile()) return { stable: true };
-    yield* emitFile(rel, { ...before, mtimeMs, mode: before.mode }, abs);
+    const handle = await openNoFollow(abs, before);
+    if (!handle) {
+      // Gone or swapped before its read. If an earlier read of it is already
+      // in the archive, that copy may be torn: it is never counted as backed up.
+      if (retries > 0) stats.torn.push(rel);
+      else stats.vanished.push(rel);
+      return { stable: true };
+    }
+    yield* emitFile(rel, { ...before, mtimeMs, mode: before.mode }, handle);
     stats.entries.set(rel, [rel, before.size, mtimeMs, "file"]);
     let after;
     try {
@@ -352,6 +400,7 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
       vanished: stats.vanished,
       changedDuringRead: stats.changedDuringRead,
       unstable: stats.unstable,
+      torn: stats.torn,
       heldBack: walk.heldBack?.length ?? 0,
       sqlite,
     };
@@ -361,7 +410,7 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
       manifestFile,
       manifest,
       ok: problems.length === 0,
-      degraded: stats.unstable.length > 0,
+      degraded: stats.unstable.length > 0 || stats.torn.length > 0,
       problems,
       encryptedBytes: result.encryptedBytes,
     };
@@ -465,38 +514,30 @@ function fromHome(home, rel) {
 }
 
 /**
- * Commits that exist on a remote only as tags (the 2026-10-01 cleanup turned
- * stale branches into archive/* tags on GitHub; controller note). Asked of the
- * remote itself with a short deadline; when it cannot be reached the bundle
- * simply carries those commits too, which is larger but never loses any.
+ * The commits every remote has right now: the tips of its branches and tags
+ * (`git ls-remote`, 45 s, never prompts). Returns null when any remote cannot
+ * be reached, so callers fall back to the safe path.
  */
-async function remoteTagCommits(repo, remotes) {
-  const shas = new Set();
-  let reachable = remotes.length > 0;
+async function remoteTips(repo, remotes) {
+  if (!remotes.length) return null;
+  const tips = new Set();
   for (const remote of remotes) {
+    let out;
     try {
-      const out = await runCapture(GIT, ["--no-optional-locks", "-C", repo, "ls-remote", "--tags", remote], {
+      out = await runCapture(GIT, ["--no-optional-locks", "-C", repo, "ls-remote", "--heads", "--tags", remote], {
         env: { ...GIT_ENV, GIT_SSH_COMMAND: "ssh -o BatchMode=yes -o ConnectTimeout=10" },
         timeoutMs: 45_000,
       });
-      if (out.code !== 0) {
-        reachable = false;
-        continue;
-      }
-      for (const line of out.stdout.toString("utf8").split("\n")) {
-        const sha = line.split("\t")[0];
-        if (/^[0-9a-f]{40}$/.test(sha)) shas.add(sha);
-      }
     } catch {
-      reachable = false;
+      return null;
+    }
+    if (out.code !== 0) return null;
+    for (const line of out.stdout.toString("utf8").split("\n")) {
+      const sha = line.split("\t")[0];
+      if (/^[0-9a-f]{40}$/.test(sha)) tips.add(sha);
     }
   }
-  const local = [];
-  for (const sha of shas) {
-    const exists = await git(repo, ["cat-file", "-e", `${sha}^{commit}`]).catch(() => ({ code: 1 }));
-    if (exists.code === 0) local.push(sha);
-  }
-  return { shas: local, reachable };
+  return tips;
 }
 
 function bundlePrerequisites(bundle) {
@@ -505,8 +546,17 @@ function bundlePrerequisites(bundle) {
   return header.split("\n").filter((line) => line.startsWith("-")).map((line) => line.slice(1, 41));
 }
 
-async function createBundle(repoOrWorktree, positive, exclusions) {
-  const result = await git(repoOrWorktree, ["bundle", "create", "-", ...positive, "--not", "--remotes", ...exclusions.map((sha) => `^${sha}`)], { maxBytes: BUNDLE_CAP });
+/** Local refs worth keeping: every branch, every tag, and the stash. */
+async function positiveRefs(repo) {
+  const refs = ["--branches", "--tags"];
+  const stash = await git(repo, ["rev-parse", "--verify", "--quiet", "refs/stash"]).catch(() => ({ code: 1 }));
+  if (stash.code === 0) refs.push("refs/stash");
+  return refs;
+}
+
+async function createBundle(repoOrWorktree, positive, { full = false } = {}) {
+  const args = full ? ["bundle", "create", "-", ...positive] : ["bundle", "create", "-", ...positive, "--not", "--remotes"];
+  const result = await git(repoOrWorktree, args, { maxBytes: BUNDLE_CAP });
   if (result.code !== 0) {
     if (/empty bundle/i.test(result.stderr)) return null;
     throw Object.assign(new Error(`git bundle failed: ${result.stderr.trim().slice(0, 160)}`), { code: "GIT_BUNDLE_FAILED" });
@@ -514,23 +564,34 @@ async function createBundle(repoOrWorktree, positive, exclusions) {
   return result.stdout;
 }
 
-async function prerequisitesOnRemote(repo, prerequisites, exclusions) {
-  const tagged = new Set(exclusions);
+/**
+ * A bundle made with `--not --remotes` needs its base commits to exist on
+ * GitHub at restore time. Local remote-tracking refs can be stale after a
+ * force-push or a deleted branch (Section 3 review), so each base commit must
+ * be an ancestor of a tip the remote has RIGHT NOW. "verified" when proven,
+ * "unreachable" when GitHub could not be asked, "missing" when a base commit
+ * is not under any current tip.
+ */
+async function prerequisitesOnRemote(repo, prerequisites, tips) {
+  if (!prerequisites.length) return "verified";
+  if (!tips) return "unreachable";
+  const localTips = [];
+  for (const tip of tips) {
+    const exists = await git(repo, ["cat-file", "-e", `${tip}^{commit}`]).catch(() => ({ code: 1 }));
+    if (exists.code === 0) localTips.push(tip);
+  }
   for (const sha of prerequisites) {
-    if (tagged.has(sha)) continue;
-    const contains = await gitText(repo, ["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/remotes"]).catch(() => "");
-    if (contains.trim()) continue;
-    let onTag = false;
-    for (const tagSha of tagged) {
-      const ancestor = await git(repo, ["merge-base", "--is-ancestor", sha, tagSha]).catch(() => ({ code: 1 }));
+    let found = false;
+    for (const tip of localTips) {
+      const ancestor = await git(repo, ["merge-base", "--is-ancestor", sha, tip]).catch(() => ({ code: 1 }));
       if (ancestor.code === 0) {
-        onTag = true;
+        found = true;
         break;
       }
     }
-    if (!onTag) return false;
+    if (!found) return "missing";
   }
-  return true;
+  return "verified";
 }
 
 async function captureUntracked(worktree, home, problems) {
@@ -589,12 +650,22 @@ async function captureRepo(home, repoRel, problems) {
   const remoteUrls = {};
   for (const remote of remotes) remoteUrls[remote] = (await gitText(repo, ["remote", "get-url", remote])).trim();
   const refs = (await gitText(repo, ["for-each-ref", "--format=%(objectname) %(refname)"])).split("\n").filter(Boolean);
-  const { shas: exclusions, reachable } = await remoteTagCommits(repo, remotes);
+  const tips = await remoteTips(repo, remotes);
+  const positive = await positiveRefs(repo);
 
-  const bundle = await createBundle(repo, ["--branches"], exclusions);
-  const prerequisites = bundle ? bundlePrerequisites(bundle) : [];
-  const prerequisitesOk = bundle ? await prerequisitesOnRemote(repo, prerequisites, exclusions) : true;
-  if (!prerequisitesOk) problems.push(`bundle prerequisites not on a remote for one repository`);
+  // Unpushed work only, when its base commits are proven to be on GitHub now.
+  // Otherwise the bundle carries the full history, so a restore never depends
+  // on GitHub keeping a commit (a force-push, a deleted branch, an
+  // unreachable remote, a repo with no remote at all).
+  let bundle = await createBundle(repo, positive);
+  let prerequisites = bundle ? bundlePrerequisites(bundle) : [];
+  let prerequisitesState = bundle ? await prerequisitesOnRemote(repo, prerequisites, tips) : "verified";
+  let fullHistory = false;
+  if (bundle && prerequisitesState !== "verified") {
+    bundle = await createBundle(repo, positive, { full: true });
+    prerequisites = [];
+    fullHistory = true;
+  }
 
   const worktrees = [];
   for (const wt of parseWorktrees(await gitText(repo, ["worktree", "list", "--porcelain"]))) {
@@ -605,7 +676,11 @@ async function captureRepo(home, repoRel, problems) {
       if (diff.code !== 0) problems.push(`git diff failed in one worktree`);
       else entry.patch = diff.stdout.toString("utf8");
       if (wt.detached) {
-        const detachedBundle = await createBundle(wt.path, ["HEAD"], exclusions);
+        let detachedBundle = await createBundle(wt.path, ["HEAD"]);
+        if (detachedBundle && (await prerequisitesOnRemote(wt.path, bundlePrerequisites(detachedBundle), tips)) !== "verified") {
+          detachedBundle = await createBundle(wt.path, ["HEAD"], { full: true });
+          entry.detachedFullHistory = true;
+        }
         if (detachedBundle) entry.detachedBundleBase64 = detachedBundle.toString("base64");
       }
     }
@@ -618,12 +693,13 @@ async function captureRepo(home, repoRel, problems) {
   return {
     rel: repoRel,
     remotes: remoteUrls,
-    remoteTagsChecked: reachable,
+    remoteReachable: tips !== null,
     refs,
     bundleBase64: bundle ? bundle.toString("base64") : null,
     prerequisites,
-    prerequisitesOk,
-    exclusions,
+    prerequisitesOk: !fullHistory,
+    fullHistory,
+    positive,
     worktrees,
   };
 }
@@ -645,6 +721,7 @@ function diffSections(text) {
 }
 
 const SCAN_LIMIT = 1024 * 1024;
+const SECRET_SEGMENTS = new Set([".ssh", ".plaud", ".supabase", ".mcp-auth", ".image-studio"]);
 
 /**
  * Every piece of content a repo capture carries, tagged with the
@@ -670,7 +747,10 @@ async function repoContent(home, captured) {
   const pushText = (file, text) => parts.push({ file, buffer: Buffer.from(text, "utf8") });
 
   for (const wt of captured.worktrees) {
-    for (const section of diffSections(wt.patch)) pushText(section.file, section.text);
+    for (const section of diffSections(wt.patch)) {
+      pushText(section.file, section.text);
+      if (section.file) parts.push({ file: section.file, buffer: Buffer.from(section.file, "utf8"), pathOnly: true });
+    }
     const wtPath = fromHome(home, wt.rel);
     const changed = await git(wtPath, ["diff", "--name-only", "-z", "HEAD", ...oldProjectPathspec(home, wtPath)]).catch(() => null);
     if (changed && changed.code === 0) {
@@ -695,12 +775,14 @@ async function repoContent(home, captured) {
   }
 
   const ranges = [];
-  if (captured.bundleBase64) ranges.push({ cwd: repo, positive: ["--branches"] });
+  if (captured.bundleBase64) ranges.push({ cwd: repo, positive: captured.positive });
   for (const wt of captured.worktrees) {
     if (wt.detachedBundleBase64) ranges.push({ cwd: fromHome(home, wt.rel), positive: ["HEAD"] });
   }
   for (const range of ranges) {
-    const rangeArgs = [...range.positive, "--not", "--remotes", ...captured.exclusions.map((sha) => `^${sha}`)];
+    // Content not on any remote branch is what is new here; a full-history
+    // fallback bundle also carries history that GitHub already holds.
+    const rangeArgs = [...range.positive, "--not", "--remotes"];
     const messages = await git(range.cwd, ["log", "--format=%B", ...rangeArgs], { maxBytes: 64 * 1024 * 1024 }).catch(() => null);
     if (messages?.code === 0) pushText(null, messages.stdout.toString("utf8"));
     else parts.push({ file: null, buffer: null });
@@ -723,6 +805,8 @@ async function repoContent(home, captured) {
         throw Object.assign(new Error("an unpushed commit touches the old OptimuMedicine project"), { code: "OLD_PROJECT_IN_HISTORY" });
       }
       if (status === "D" || !/^[0-9a-f]{40}$/.test(newSha) || /^0+$/.test(newSha)) continue;
+      // The path itself: a secret file name, or a name that identifies work.
+      parts.push({ file, buffer: Buffer.from(file, "utf8"), pathOnly: true });
       blobs.set(newSha, file);
     }
     for (const [sha, file] of blobs) {
@@ -767,6 +851,11 @@ async function classifyCapture(home, set, captured) {
     if (part.buffer === null) {
       secrets += 1;
       markers += 1;
+      continue;
+    }
+    if (part.pathOnly) {
+      if (isSecretName(path.basename(part.file)) || part.file.split("/").some((segment) => SECRET_SEGMENTS.has(segment))) secrets += 1;
+      if (hasWorkMarker(part.file)) markers += 1;
       continue;
     }
     if (hasSecretContent(part.buffer, { ignore: ignoreFor.get(part.file) ?? [] })) secrets += 1;
@@ -890,6 +979,103 @@ export async function gitFingerprint(set, { home }) {
 
 // ---------------------------------------------------------------- checking
 
+function parseOctal(field) {
+  const text = field.toString("latin1").replace(/\0.*$/s, "").trim();
+  return text ? parseInt(text, 8) : 0;
+}
+
+function parsePax(buffer) {
+  const records = {};
+  let offset = 0;
+  while (offset < buffer.length) {
+    const space = buffer.indexOf(0x20, offset);
+    if (space < 0) break;
+    const length = parseInt(buffer.subarray(offset, space).toString("latin1"), 10);
+    if (!length) break;
+    const record = buffer.subarray(space + 1, offset + length - 1).toString("utf8");
+    const equals = record.indexOf("=");
+    records[record.slice(0, equals)] = record.slice(equals + 1);
+    offset += length;
+  }
+  return records;
+}
+
+/**
+ * A pass-through stream that reads POSIX ustar/pax headers as the archive
+ * flows by: `stats.entries` counts logical entries (pax extended headers are
+ * not entries), and any entry whose path is a key of `capture` is written to
+ * the mapped file.
+ */
+export function tarReader({ capture = new Map() } = {}) {
+  const stats = { entries: 0 };
+  let buffered = Buffer.alloc(0);
+  let state = { mode: "header" };
+  let pax = null;
+  const take = (n) => {
+    const out = buffered.subarray(0, n);
+    buffered = buffered.subarray(n);
+    return out;
+  };
+  const transform = new Transform({
+    transform(chunk, _encoding, callback) {
+      buffered = buffered.length ? Buffer.concat([buffered, chunk]) : chunk;
+      try {
+        for (;;) {
+          if (state.mode === "header") {
+            if (buffered.length < BLOCK) break;
+            const header = take(BLOCK);
+            if (header.every((byte) => byte === 0)) continue;
+            const type = String.fromCharCode(header[156] || 0x30);
+            let size = parseOctal(header.subarray(124, 136));
+            const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/s, "");
+            const prefix = header.subarray(345, 500).toString("utf8").replace(/\0.*$/s, "");
+            if (type === "x" || type === "g") {
+              state = { mode: "pax", remaining: size, padding: (BLOCK - (size % BLOCK)) % BLOCK, data: [], global: type === "g" };
+              continue;
+            }
+            const fullName = pax?.path ?? (prefix ? `${prefix}/${name}` : name);
+            if (pax?.size !== undefined) size = Number(pax.size);
+            pax = null;
+            stats.entries += 1;
+            const target = capture.get(fullName.replace(/\/$/, ""));
+            const fd = target && type === "0" ? fs.openSync(target, "w", 0o600) : null;
+            state = { mode: "data", remaining: size, padding: (BLOCK - (size % BLOCK)) % BLOCK, fd };
+          } else if (state.mode === "pax") {
+            if (state.remaining > 0) {
+              if (!buffered.length) break;
+              const piece = take(Math.min(state.remaining, buffered.length));
+              state.data.push(piece);
+              state.remaining -= piece.length;
+              continue;
+            }
+            if (buffered.length < state.padding) break;
+            take(state.padding);
+            if (!state.global) pax = parsePax(Buffer.concat(state.data));
+            state = { mode: "header" };
+          } else {
+            if (state.remaining > 0) {
+              if (!buffered.length) break;
+              const piece = take(Math.min(state.remaining, buffered.length));
+              if (state.fd !== null) fs.writeSync(state.fd, piece);
+              state.remaining -= piece.length;
+              continue;
+            }
+            if (buffered.length < state.padding) break;
+            take(state.padding);
+            if (state.fd !== null) fs.closeSync(state.fd);
+            state = { mode: "header" };
+          }
+        }
+        callback(null, chunk);
+      } catch (error) {
+        callback(error);
+      }
+    },
+  });
+  transform.stats = stats;
+  return transform;
+}
+
 async function decryptManifest(manifestPath, pass) {
   const { stream, done } = decryptStream(manifestPath, pass);
   const chunks = [];
@@ -907,7 +1093,7 @@ export { decryptManifest };
  * entries, sqlite3 checks integrity and counts, git lists each bundle's heads.
  * Returns { ok, reason }. Never throws for a bad file; a bad file is !ok.
  */
-export async function checkSnapshot(encPath, manifestPath, pass, { signal } = {}) {
+export async function checkSnapshot(encPath, manifestPath, pass, { signal, timeoutMs = 30 * 60 * 1000 } = {}) {
   let manifest;
   try {
     manifest = await decryptManifest(manifestPath, pass);
@@ -932,24 +1118,39 @@ export async function checkSnapshot(encPath, manifestPath, pass, { signal } = {}
 
   try {
     if (manifest.kind === "mac-tar") {
-      const tar = spawn("/usr/bin/tar", ["-t", "-f", "-"], { stdio: ["pipe", "pipe", "pipe"] });
-      let listed = 0;
-      let partial = "";
-      tar.stdout.setEncoding("utf8");
-      tar.stdout.on("data", (chunk) => {
-        partial += chunk;
-        const lines = partial.split("\n");
-        partial = lines.pop();
-        listed += lines.length;
-      });
-      tar.stderr.resume();
+      // Two independent readers of the same stream: bsdtar must accept the
+      // whole archive, and our own header reader counts entries (a name with a
+      // newline cannot miscount) and pulls out each embedded database into the
+      // private temp folder for an integrity and row-count check.
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-check-"));
+      fs.chmodSync(dir, 0o700);
+      const embedded = new Map((manifest.sqlite ?? []).map((item, index) => [item.rel, path.join(dir, `db-${index}.db`)]));
+      const reader = tarReader({ capture: embedded });
+      const tar = spawn("/usr/bin/tar", ["-t", "-f", "-"], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
       const tarExit = new Promise((resolve) => tar.on("close", resolve));
-      await pipeline([...stages, tar.stdin], signal ? { signal } : {});
-      await done;
-      const code = await tarExit;
-      if (partial) listed += 1;
-      if (code !== 0) return { ok: false, reason: "tar could not read the archive" };
-      if (listed !== manifest.tarEntries) return { ok: false, reason: `tar listed ${listed} entries, manifest says ${manifest.tarEntries}` };
+      const deadline = setTimeout(() => killGroup(tar), timeoutMs);
+      try {
+        tar.stdin.on("error", () => {});
+        await pipeline([...stages, reader, tar.stdin], signal ? { signal } : {});
+        await done;
+        const code = await tarExit;
+        if (code !== 0) return { ok: false, reason: "tar could not read the archive" };
+        if (reader.stats.entries !== manifest.tarEntries) {
+          return { ok: false, reason: `the archive holds ${reader.stats.entries} entries, manifest says ${manifest.tarEntries}` };
+        }
+        for (const item of manifest.sqlite ?? []) {
+          const file = embedded.get(item.rel);
+          if (!fs.existsSync(file)) return { ok: false, reason: "an embedded database is missing" };
+          const info = await inspectSqliteFile(file, { signal, timeoutMs });
+          if (!info.integrityOk && item.integrityOk) return { ok: false, reason: "an embedded database fails its integrity check" };
+          if (JSON.stringify(info.tables) !== JSON.stringify(item.tables)) return { ok: false, reason: "an embedded database's row counts differ" };
+        }
+      } finally {
+        clearTimeout(deadline);
+        killGroup(tar);
+        await tarExit;
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     } else if (manifest.kind === "mac-sqlite") {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-check-"));
       fs.chmodSync(dir, 0o700);

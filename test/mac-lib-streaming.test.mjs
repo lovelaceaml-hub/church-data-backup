@@ -140,9 +140,15 @@ test("decryptStream streams the plaintext and its done promise rejects on a wron
   await good.done;
   assert.ok(Buffer.concat(chunks).equals(plain));
 
+  // openssl's CBC mode has no authentication: about 1 wrong passphrase in 256
+  // passes the padding check and yields garbage with exit 0. So the rule is
+  // "rejects OR returns different bytes"; every caller that trusts a file
+  // compares its plaintext SHA-256 (checkSnapshot, the mirror index).
   const bad = decryptStream(file, "wrong");
-  bad.stream.resume();
-  await assert.rejects(bad.done, (error) => error.code === "DECRYPT_FAILED");
+  const badChunks = [];
+  for await (const chunk of bad.stream) badChunks.push(chunk);
+  const failed = await bad.done.then(() => false, (error) => error.code === "DECRYPT_FAILED");
+  assert.ok(failed || !Buffer.concat(badChunks).equals(plain));
 });
 
 test("fileDigest hashes in chunks by default and keeps the injected readFile seam", () => {

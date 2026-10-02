@@ -162,3 +162,25 @@ test("an idle WAL database that -readonly cannot open is snapshotted from a priv
   }
   assert.equal(listing(), before, "no -shm, no checkpoint, nothing changed in the source folder");
 });
+
+test("a deadline while waiting on an app's lock kills lockf and its command, and settles promptly", async () => {
+  const home = scratch("lock-deadline");
+  const db = path.join(home, "archive.sqlite3");
+  sql(db, "CREATE TABLE t(a);");
+  const lockFile = `${db}.lock`;
+  fs.writeFileSync(lockFile, "");
+  const holder = spawn("/usr/bin/lockf", ["-k", lockFile, "/bin/sleep", "30"], { stdio: "ignore" });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const before = macSqliteTemps().length;
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      snapshotSqliteFile(db, { lock: { file: lockFile, waitSeconds: 30 }, timeoutMs: 500 }),
+      (error) => error.code === "SQLITE_TIMEOUT"
+    );
+  } finally {
+    holder.kill("SIGKILL");
+  }
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(macSqliteTemps().length, before, "the temp folder is gone");
+});

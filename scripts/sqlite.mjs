@@ -81,63 +81,79 @@ export function dumpSqlite(dbPath) {
  * execFileSync path had no timeout, so a stuck snapshot could hold the shared
  * backup lock forever.
  */
-function runAsync(args, { timeoutMs = 10 * 60 * 1000, signal, lock } = {}) {
+function runTool(tool, toolArgs, { timeoutMs = 10 * 60 * 1000, signal, lock, label } = {}) {
   return new Promise((resolve, reject) => {
-    const command = lock ? "/usr/bin/lockf" : SQLITE;
-    const argv = lock ? ["-k", "-t", String(lock.waitSeconds ?? 600), lock.file, SQLITE, ...args] : args;
-    const child = spawn(command, argv, { stdio: ["ignore", "pipe", "pipe"] });
+    const command = lock ? "/usr/bin/lockf" : tool;
+    const argv = lock ? ["-k", "-t", String(lock.waitSeconds ?? 600), lock.file, tool, ...toolArgs] : toolArgs;
+    // Its own process group: a deadline kills lockf AND the command it
+    // started, and the promise settles only once they have exited, so nothing
+    // keeps working after the caller has cleaned up its temp folder.
+    const child = spawn(command, argv, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let killedWith = null;
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk.slice(0, 2000); });
-    const fail = (code, message) => {
-      child.kill("SIGKILL");
-      reject(Object.assign(new Error(message), { code }));
+    const kill = (code, message) => {
+      if (killedWith) return;
+      killedWith = Object.assign(new Error(message), { code });
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
     };
-    const timer = setTimeout(() => fail("SQLITE_TIMEOUT", "sqlite snapshot timed out"), timeoutMs);
-    const onAbort = () => fail("ABORT_ERR", "sqlite snapshot aborted");
+    const timer = setTimeout(() => kill("SQLITE_TIMEOUT", `${label} timed out`), timeoutMs);
+    const onAbort = () => kill("ABORT_ERR", `${label} aborted`);
     signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
     child.on("error", (error) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       reject(error);
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-      if (code === 0) resolve(stdout);
+      if (killedWith) reject(killedWith);
+      else if (code === 0) resolve(stdout);
       else if (lock && code === 75) reject(Object.assign(new Error("database lock busy"), { code: "SQLITE_LOCK_BUSY" }));
-      else reject(Object.assign(new Error(`sqlite3 exited ${code}: ${stderr.trim().slice(0, 200)}`), { code: "SQLITE_FAILED" }));
+      else reject(Object.assign(new Error(`${label} exited ${code}: ${stderr.trim().slice(0, 200)}`), { code: "SQLITE_FAILED" }));
     });
   });
 }
 
+function runAsync(args, options = {}) {
+  return runTool(SQLITE, args, { ...options, label: "sqlite3" });
+}
+
 /** Copy one file with /bin/cp (under the app's lock when given), killable like runAsync. */
-function runCopy(from, to, { lock, timeoutMs = 10 * 60 * 1000, signal } = {}) {
-  return new Promise((resolve, reject) => {
-    const command = lock ? "/usr/bin/lockf" : "/bin/cp";
-    const argv = lock ? ["-k", "-t", String(lock.waitSeconds ?? 600), lock.file, "/bin/cp", from, to] : [from, to];
-    const child = spawn(command, argv, { stdio: ["ignore", "ignore", "pipe"] });
-    child.stderr.resume();
-    const fail = (code, message) => {
-      child.kill("SIGKILL");
-      reject(Object.assign(new Error(message), { code }));
-    };
-    const timer = setTimeout(() => fail("SQLITE_TIMEOUT", "database copy timed out"), timeoutMs);
-    const onAbort = () => fail("ABORT_ERR", "database copy aborted");
-    signal?.addEventListener("abort", onAbort, { once: true });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      if (code === 0) {
-        fs.chmodSync(to, 0o600);
-        resolve();
-      } else if (lock && code === 75) reject(Object.assign(new Error("database lock busy"), { code: "SQLITE_LOCK_BUSY" }));
-      else reject(Object.assign(new Error(`database copy failed (${code})`), { code: "SQLITE_FAILED" }));
-    });
-  });
+async function runCopy(from, to, options = {}) {
+  await runTool("/bin/cp", [from, to], { ...options, label: "database copy" });
+  fs.chmodSync(to, 0o600);
+}
+
+/**
+ * True for a database in WAL mode that no process has open right now (no
+ * -shm file). Opening such a file, even with -readonly, may create a -shm
+ * beside it, so it is snapshotted from a private copy instead.
+ */
+function idleWal(dbPath) {
+  if (fs.existsSync(`${dbPath}-shm`)) return false;
+  try {
+    const fd = fs.openSync(dbPath, "r");
+    try {
+      const header = Buffer.alloc(20);
+      fs.readSync(fd, header, 0, 20, 0);
+      return header.subarray(0, 15).toString("latin1") === "SQLite format 3" && header[18] === 2 && header[19] === 2;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -159,10 +175,12 @@ export async function snapshotSqliteFile(dbPath, { lock, timeoutMs, signal } = {
   try {
     const quoted = tmpPath.replace(/'/g, "''");
     try {
+      if (idleWal(dbPath)) throw Object.assign(new Error("unable to open database file (idle WAL)"), { code: "SQLITE_FAILED" });
       await runAsync(["-readonly", dbPath, `VACUUM INTO '${quoted}'`], { timeoutMs, signal, lock });
     } catch (error) {
       // A WAL database whose -shm does not exist (an idle app, an archived
-      // copy) cannot be opened with -readonly: SQLite may not create the -shm.
+      // copy) is never opened in place: -readonly may fail, or may create a
+      // -shm beside it (Section 3 review).
       // A normal open of the live file could run recovery or checkpoint it on
       // close, which writes to the source. Instead the database and its WAL
       // are copied into this private temp folder (under the app's lock when

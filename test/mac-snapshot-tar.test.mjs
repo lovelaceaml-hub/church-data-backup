@@ -283,3 +283,72 @@ test("an unchanged fingerprint writes nothing; touching one file makes the set d
   assert.equal(shouldWrite(state, set, null, walkSet(set, { home }).fingerprint), true);
   assert.equal(shouldWrite({ sets: {} }, set, "2026-09", first), true);
 });
+
+// ---- Section 3 review fixes
+
+test("a file that changes and then vanishes before its re-read is reported torn, never as backed up", async () => {
+  const home = scratch("torn-home");
+  write(home, "src/a-first.bin", Buffer.alloc(3 * 1024 * 1024, 0x61));
+  write(home, "src/b-steady.txt", "steady");
+  const items = walkSet(setOf({}), { home }).files;
+  const stats = {};
+  let bytes = 0;
+  let done = false;
+  for await (const chunk of tarStream(items, { home, stats })) {
+    bytes += chunk.length;
+    if (!done && bytes > 1024 * 1024) {
+      done = true;
+      fs.writeFileSync(path.join(home, "src/a-first.bin"), "short");
+    }
+    if (done && bytes > 3 * 1024 * 1024 && fs.existsSync(path.join(home, "src/a-first.bin"))) {
+      fs.rmSync(path.join(home, "src/a-first.bin"));
+    }
+  }
+  assert.deepEqual(stats.torn, ["src/a-first.bin"]);
+});
+
+test("the tar writer never follows a file that became a symlink, nor reads a swapped file", async () => {
+  const { openNoFollow } = await import("../scripts/mac-snapshot.mjs");
+  const home = scratch("swap-home");
+  write(home, "outside-secret.txt", "must never be archived");
+  write(home, "src/a.txt", "a");
+  const declared = fs.lstatSync(path.join(home, "src/a.txt"));
+  fs.rmSync(path.join(home, "src/a.txt"));
+  fs.symlinkSync(path.join(home, "outside-secret.txt"), path.join(home, "src/a.txt"));
+  assert.equal(await openNoFollow(path.join(home, "src/a.txt"), declared), null, "a symlink is not opened");
+  fs.rmSync(path.join(home, "src/a.txt"));
+  write(home, "src/a.txt", "a replacement file");
+  assert.equal(await openNoFollow(path.join(home, "src/a.txt"), declared), null, "a different inode is not read");
+  const fresh = fs.lstatSync(path.join(home, "src/a.txt"));
+  const handle = await openNoFollow(path.join(home, "src/a.txt"), fresh);
+  assert.ok(handle);
+  await handle.close();
+});
+
+test("a file name with a newline still checks out (entries are counted from the headers)", async () => {
+  const home = scratch("newline-home");
+  write(home, "src/two\nlines.txt", "odd name");
+  write(home, "src/plain.txt", "plain");
+  const set = setOf({});
+  const result = await writeTarSnapshot(set, walkSet(set, { home }), { home, outDir: scratch("newline-out"), stamp: snapshotStamp(), pass: PASS });
+  const check = await checkSnapshot(result.file, result.manifestFile, PASS);
+  assert.equal(check.ok, true, check.reason);
+});
+
+test("checkSnapshot opens every database embedded in a tar and compares it with the manifest", async () => {
+  const { encryptTo } = await import("../scripts/lib.mjs");
+  const home = scratch("embedded-home");
+  execFileSync("/usr/bin/sqlite3", [path.join(home, "app.db"), "CREATE TABLE t(a); INSERT INTO t VALUES (1),(2);"]);
+  fs.mkdirSync(path.join(home, "src"));
+  fs.renameSync(path.join(home, "app.db"), path.join(home, "src/app.db"));
+  const set = setOf({});
+  const outDir = scratch("embedded-out");
+  const result = await writeTarSnapshot(set, walkSet(set, { home }), { home, outDir, stamp: snapshotStamp(), pass: PASS });
+  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, true);
+  const forged = { ...result.manifest, sqlite: [{ ...result.manifest.sqlite[0], tables: { t: 99 } }] };
+  fs.rmSync(result.manifestFile);
+  encryptTo(result.manifestFile, Buffer.from(JSON.stringify(forged)), PASS);
+  const check = await checkSnapshot(result.file, result.manifestFile, PASS);
+  assert.equal(check.ok, false);
+  assert.match(check.reason, /row counts/);
+});

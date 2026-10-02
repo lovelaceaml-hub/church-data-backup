@@ -184,3 +184,49 @@ test("the git fingerprint changes with a new edit to an already modified file, a
   assert.equal(result.ok, false);
   assert.equal((await inspectGitSet(missing, { home: f.home })).missing, 1);
 });
+
+test("when GitHub no longer has a bundle's base commit, the capture falls back to full history and still restores", async () => {
+  const f = fixture();
+  // Rewrite the remote's main so the pushed commit the local work builds on is gone there.
+  const other = path.join(scratch("git-other"), "app");
+  execFileSync("git", ["clone", "-q", f.remote, other], { env: ENV });
+  git(other, "checkout", "-q", "--orphan", "rewritten");
+  write(other, "new.txt", "history rewritten\n");
+  git(other, "add", "new.txt");
+  git(other, "commit", "-q", "-m", "force-pushed history");
+  git(other, "push", "-q", "--force", "origin", "rewritten:main");
+  git(other, "push", "-q", "origin", "--delete", "archive/stale");
+
+  const result = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-fp-out"), stamp: snapshotStamp(), pass: PASS });
+  const doc = JSON.parse(zlib.gunzipSync(decryptFrom(result.file, PASS)).toString("utf8"));
+  const captured = doc.repos[0];
+  assert.equal(captured.fullHistory, true);
+  const restore = path.join(scratch("git-fp-restore"), "app");
+  execFileSync("git", ["clone", "-q", f.remote, restore], { env: ENV });
+  const bundleFile = path.join(path.dirname(restore), "all.bundle");
+  fs.writeFileSync(bundleFile, Buffer.from(captured.bundleBase64, "base64"));
+  git(restore, "fetch", "-q", bundleFile, "refs/heads/*:refs/remotes/backup/*");
+  assert.equal(git(restore, "log", "--format=%s", "backup/main").trim().split("\n").at(-1), "first, pushed");
+});
+
+test("local tags and the stash are captured, and a secret file name in an unpushed commit stops the snapshot", async () => {
+  const f = fixture();
+  git(f.repo, "tag", "local-only-tag");
+  write(f.repo, "README.md", "app\nstashed edit\n");
+  git(f.repo, "stash", "push", "-q", "-m", "wip");
+  const result = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-refs-out"), stamp: snapshotStamp(), pass: PASS });
+  const doc = JSON.parse(zlib.gunzipSync(decryptFrom(result.file, PASS)).toString("utf8"));
+  const bundleFile = path.join(scratch("git-refs-bundle"), "refs.bundle");
+  fs.writeFileSync(bundleFile, Buffer.from(doc.repos[0].bundleBase64, "base64"));
+  const heads = execFileSync("git", ["bundle", "list-heads", bundleFile], { encoding: "utf8" });
+  assert.match(heads, /refs\/tags\/local-only-tag/);
+  assert.match(heads, /refs\/stash/);
+
+  write(f.repo, "config/credentials.txt", "nothing key-shaped here\n");
+  git(f.repo, "add", ".");
+  git(f.repo, "commit", "-q", "-m", "oops");
+  await assert.rejects(
+    writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-name-out"), stamp: snapshotStamp(), pass: PASS }),
+    (error) => error.code === "SECRET_IN_GIT"
+  );
+});

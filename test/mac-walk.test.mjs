@@ -284,3 +284,14 @@ test("placeholders beyond the set's allowance fail the set", () => {
     fs.chmodSync(path.join(root, "data/p2"), 0o755);
   }
 });
+
+test("a glob is never expanded through a symlinked folder", () => {
+  const root = home("glob-link");
+  write(root, "Work/projects/one/memory/a.md");
+  fs.mkdirSync(path.join(root, "notes"), { recursive: true });
+  fs.symlinkSync(path.join(root, "Work", "projects"), path.join(root, "notes", "projects"));
+  assert.deepEqual(expandSource(root, "notes/projects/*/memory"), ["notes/projects/*/memory"]);
+  const walk = walkSet(tarSet(["notes/projects/*/memory"]), { home: root });
+  assert.deepEqual(walk.files, []);
+  assert.deepEqual(walk.unreadable.map((item) => item.code), ["SOURCE_THROUGH_SYMLINK"]);
+});
