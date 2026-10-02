@@ -65,19 +65,26 @@ export function isSecretFolder(rel) {
 
 // Built from pieces so this file never contains a string a scanner would read
 // as a real key.
-const KEY_SHAPES = [
-  new RegExp(["-----BEGIN ", "[A-Z ]*", "PRIVATE KEY-----"].join("")),
-  new RegExp(["sk", "-ant-", "[A-Za-z0-9_-]{20,}"].join("")),
-  new RegExp(["AK", "IA", "[0-9A-Z]{16}"].join("")),
-  new RegExp(["gh", "p_", "[A-Za-z0-9]{30,}"].join("")),
-  new RegExp(["github", "_pat_", "[A-Za-z0-9_]{20,}"].join("")),
-  new RegExp(["xox", "[abposr]-", "[A-Za-z0-9-]{10,}"].join("")),
-  new RegExp(["AI", "za", "[0-9A-Za-z_-]{35}"].join("")),
-];
+const KEY_SHAPES = {
+  "private-key": new RegExp(["-----BEGIN ", "[A-Z ]*", "PRIVATE KEY-----"].join("")),
+  "anthropic-key": new RegExp(["sk", "-ant-", "[A-Za-z0-9_-]{20,}"].join("")),
+  "aws-key": new RegExp(["AK", "IA", "[0-9A-Z]{16}"].join("")),
+  "github-token": new RegExp(["gh", "p_", "[A-Za-z0-9]{30,}"].join("")),
+  "github-pat": new RegExp(["github", "_pat_", "[A-Za-z0-9_]{20,}"].join("")),
+  "slack-token": new RegExp(["xox", "[abposr]-", "[A-Za-z0-9-]{10,}"].join("")),
+  "google-api-key": new RegExp(["AI", "za", "[0-9A-Za-z_-]{35}"].join("")),
+};
 
-export function hasSecretContent(buffer) {
-  const text = buffer.toString("utf8");
-  return KEY_SHAPES.some((pattern) => pattern.test(text));
+/**
+ * True when the text holds a key shape. `ignore` names shapes a reviewed,
+ * file-level exception allows (only ever one shape for one file); every other
+ * shape is still checked. Bytes are read as latin1 too, so a key inside a
+ * binary file is still seen.
+ */
+export function hasSecretContent(buffer, { ignore = [] } = {}) {
+  const skip = new Set(ignore);
+  const texts = [buffer.toString("utf8"), buffer.toString("latin1")];
+  return Object.entries(KEY_SHAPES).some(([name, pattern]) => !skip.has(name) && texts.some((text) => pattern.test(text)));
 }
 
 // ------------------------------------------------------------ work markers
@@ -225,6 +232,28 @@ function ancestorsAreReal(home, rel) {
 const HEADER_BYTES = 16;
 const TEXT_SCAN_LIMIT = 1024 * 1024;
 const PLACEHOLDER_CODES = new Set(["EDEADLK", "ETIMEDOUT"]);
+const UF_COMPRESSED = 0x20;
+
+/** BSD file flags (st_flags) of a path, or null when they cannot be read. */
+function bsdFlags(abs) {
+  try {
+    return parseInt(execFileSync("/usr/bin/stat", ["-f", "%Xf", abs], { encoding: "utf8", timeout: 10_000 }).trim(), 16);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The signature of the leftover cloud placeholders measured on 2026-10-02: a
+ * FOLDER whose listing deadlocks or times out and whose BSD flags carry
+ * UF_COMPRESSED (a dataless File Provider folder). Anything else that fails
+ * with those codes, every file included, is an ordinary unreadable failure.
+ */
+export function isCloudPlaceholder(abs, error, { flagsOf = bsdFlags } = {}) {
+  if (!PLACEHOLDER_CODES.has(error?.code)) return false;
+  const flags = flagsOf(abs);
+  return flags !== null && (flags & UF_COMPRESSED) === UF_COMPRESSED;
+}
 const GIT_DIRTY_FILE_CAP = 50 * 1024 * 1024;
 
 function readSmall(abs, size) {
@@ -265,7 +294,7 @@ function partitionKey(file) {
  * Walk a tar or mirror set (an sqlite set walks just its database file; git
  * sets are fingerprinted by scripts/mac-snapshot.mjs from refs and status).
  */
-export function walkSet(set, { home, gitExec = execFileSync } = {}) {
+export function walkSet(set, { home, gitExec = execFileSync, flagsOf = bsdFlags } = {}) {
   const result = {
     files: [],
     heldBack: [],
@@ -313,8 +342,7 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
       try {
         head = readSmall(path.join(home, rel), stat.size);
       } catch (error) {
-        if (PLACEHOLDER_CODES.has(error.code)) result.placeholders += 1;
-        else result.unreadable.push({ rel, code: error.code ?? "EREAD" });
+        result.unreadable.push({ rel, code: error.code ?? "EREAD" });
         return;
       }
       if (head.subarray(0, HEADER_BYTES).toString("latin1").startsWith("SQLite format 3") && !set.rawSqlite && set.kind === "tar") {
@@ -349,8 +377,7 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
     try {
       stat = fs.lstatSync(path.join(home, rel));
     } catch (error) {
-      if (PLACEHOLDER_CODES.has(error.code)) result.placeholders += 1;
-      else if (error.code !== "ENOENT") result.unreadable.push({ rel, code: error.code ?? "ESTAT" });
+      if (error.code !== "ENOENT") result.unreadable.push({ rel, code: error.code ?? "ESTAT" });
       return;
     }
     if (stat.isSymbolicLink()) {
@@ -364,7 +391,7 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
       try {
         names = fs.readdirSync(path.join(home, rel));
       } catch (error) {
-        if (PLACEHOLDER_CODES.has(error.code)) result.placeholders += 1;
+        if (isCloudPlaceholder(path.join(home, rel), error, { flagsOf })) result.placeholders += 1;
         else result.unreadable.push({ rel, code: error.code ?? "EREADDIR" });
         return;
       }
@@ -491,13 +518,15 @@ export async function probeWorkMarkers(set, walk, { home, sqliteExec = execFileS
     try {
       buffer = readSmall(path.join(home, file.rel), file.size);
     } catch {
+      // A file that cannot be read cannot be shown clean.
+      counts.probeErrors = (counts.probeErrors ?? 0) + 1;
       continue;
     }
     if (buffer.subarray(0, 8192).includes(0)) continue;
     if (hasWorkMarker(buffer.toString("utf8"))) counts.textHits += 1;
   }
   const dbs = set.kind === "sqlite" ? walk.files.filter((file) => file.rel === set.sqlite.db).map((file) => file.rel) : walk.sqliteDbs;
-  counts.probeErrors = 0;
+  counts.probeErrors ??= 0;
   for (const rel of dbs) {
     if (allow.has(rel)) continue;
     // Probed on a consistent VACUUM INTO copy (the documented short-lived

@@ -445,9 +445,23 @@ function parseWorktrees(text) {
   return worktrees;
 }
 
+/** HOME-relative when the path is inside HOME (git reports resolved paths), else absolute. */
 function homeRel(home, abs) {
-  const rel = path.relative(home, abs);
-  return rel.startsWith("..") ? abs : rel;
+  let realHome = home;
+  try {
+    realHome = fs.realpathSync(home);
+  } catch {
+    realHome = home;
+  }
+  for (const base of [realHome, home]) {
+    const rel = path.relative(base, abs);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) return rel;
+  }
+  return abs;
+}
+
+function fromHome(home, rel) {
+  return path.isAbsolute(rel) ? rel : path.join(home, rel);
 }
 
 /**
@@ -630,64 +644,135 @@ function diffSections(text) {
   return sections.filter((section) => section.text.length > 0);
 }
 
+const SCAN_LIMIT = 1024 * 1024;
+
 /**
- * Every piece of text a repo capture carries, tagged with the repo-relative
- * file it belongs to where known: uncommitted patches and unpushed commits
- * (split per file), untracked file names and contents. `null` text means a
- * part could not be read, which callers count as a hit.
+ * Every piece of content a repo capture carries, tagged with the
+ * repo-relative file it belongs to where known:
+ *   - uncommitted patches (split per file) and, read from disk, the full
+ *     current content of every changed file (a binary patch is base85, so the
+ *     patch alone would hide a key inside a binary file);
+ *   - untracked file names and contents;
+ *   - every unpushed commit's message and the FULL content of every file it
+ *     adds or changes (the bundle carries whole blobs, not diff lines).
+ * Content over 1 MiB is not scanned (the D9 rule); `unscanned` counts it.
+ * `buffer: null` means a part could not be read, which callers count as a
+ * hit. A commit that touches the old OptimuMedicine project stops the
+ * capture: Anthony asked that it never be read (it has no history in any
+ * captured repo today, verified 2026-10-02).
  */
-async function repoText(home, captured) {
+async function repoContent(home, captured) {
   const parts = [];
+  let unscanned = 0;
+  const repo = path.join(home, captured.rel);
+  const oldProject = oldProjectPathspec(home, repo).at(-1)?.replace(":(exclude,literal)", "") ?? null;
+  const touchesOldProject = (file) => oldProject && (file === oldProject || file.startsWith(`${oldProject}/`));
+  const pushText = (file, text) => parts.push({ file, buffer: Buffer.from(text, "utf8") });
+
   for (const wt of captured.worktrees) {
-    parts.push(...diffSections(wt.patch));
-    for (const file of wt.untracked) {
-      if (file.base64 && file.base64.length < 1.5 * 1024 * 1024) {
-        const data = Buffer.from(file.base64, "base64");
-        if (!data.subarray(0, 8192).includes(0)) parts.push({ file: file.rel, text: data.toString("utf8") });
+    for (const section of diffSections(wt.patch)) pushText(section.file, section.text);
+    const wtPath = fromHome(home, wt.rel);
+    const changed = await git(wtPath, ["diff", "--name-only", "-z", "HEAD", ...oldProjectPathspec(home, wtPath)]).catch(() => null);
+    if (changed && changed.code === 0) {
+      for (const file of changed.stdout.toString("utf8").split("\0").filter(Boolean)) {
+        try {
+          const stat = fs.lstatSync(path.join(wtPath, file));
+          if (!stat.isFile()) continue;
+          if (stat.size > SCAN_LIMIT) unscanned += 1;
+          else parts.push({ file, buffer: fs.readFileSync(path.join(wtPath, file)) });
+        } catch {
+          // deleted in the worktree: nothing to scan
+        }
       }
-      parts.push({ file: file.rel, text: file.rel });
+    } else {
+      parts.push({ file: null, buffer: null });
+    }
+    for (const file of wt.untracked) {
+      if (file.base64 && file.base64.length < 1.5 * SCAN_LIMIT) parts.push({ file: file.rel, buffer: Buffer.from(file.base64, "base64") });
+      else if (file.base64) unscanned += 1;
+      pushText(file.rel, file.rel);
     }
   }
-  const repo = path.join(home, captured.rel);
+
   const ranges = [];
   if (captured.bundleBase64) ranges.push({ cwd: repo, positive: ["--branches"] });
   for (const wt of captured.worktrees) {
-    if (wt.detachedBundleBase64) ranges.push({ cwd: path.join(home, wt.rel), positive: ["HEAD"] });
+    if (wt.detachedBundleBase64) ranges.push({ cwd: fromHome(home, wt.rel), positive: ["HEAD"] });
   }
   for (const range of ranges) {
-    const log = await git(range.cwd, ["log", "-p", "--format=%B", ...range.positive, "--not", "--remotes", ...captured.exclusions.map((sha) => `^${sha}`)], { maxBytes: 256 * 1024 * 1024 }).catch(() => null);
-    if (log?.code === 0) parts.push(...diffSections(log.stdout.toString("utf8")));
-    else parts.push({ file: null, text: null });
+    const rangeArgs = [...range.positive, "--not", "--remotes", ...captured.exclusions.map((sha) => `^${sha}`)];
+    const messages = await git(range.cwd, ["log", "--format=%B", ...rangeArgs], { maxBytes: 64 * 1024 * 1024 }).catch(() => null);
+    if (messages?.code === 0) pushText(null, messages.stdout.toString("utf8"));
+    else parts.push({ file: null, buffer: null });
+
+    const raw = await git(range.cwd, ["log", "--format=", "--raw", "--no-abbrev", "--no-renames", "-z", ...rangeArgs], { maxBytes: 256 * 1024 * 1024 }).catch(() => null);
+    if (!raw || raw.code !== 0) {
+      parts.push({ file: null, buffer: null });
+      continue;
+    }
+    // -z raw records: ":<modes> <old> <new> <status>\0<path>\0"
+    const fields = raw.stdout.toString("utf8").split("\0");
+    const blobs = new Map();
+    for (let i = 0; i < fields.length - 1; i += 1) {
+      const meta = fields[i].replace(/^\n+/, "");
+      if (!meta.startsWith(":")) continue;
+      const [, , , newSha, status] = meta.slice(1).split(" ");
+      const file = fields[i + 1];
+      i += 1;
+      if (touchesOldProject(file)) {
+        throw Object.assign(new Error("an unpushed commit touches the old OptimuMedicine project"), { code: "OLD_PROJECT_IN_HISTORY" });
+      }
+      if (status === "D" || !/^[0-9a-f]{40}$/.test(newSha) || /^0+$/.test(newSha)) continue;
+      blobs.set(newSha, file);
+    }
+    for (const [sha, file] of blobs) {
+      const size = await git(range.cwd, ["cat-file", "-s", sha]).catch(() => null);
+      if (!size || size.code !== 0) {
+        parts.push({ file, buffer: null });
+        continue;
+      }
+      if (Number(size.stdout.toString().trim()) > SCAN_LIMIT) {
+        unscanned += 1;
+        continue;
+      }
+      const blob = await git(range.cwd, ["cat-file", "blob", sha], { maxBytes: SCAN_LIMIT + 1 }).catch(() => null);
+      parts.push({ file, buffer: blob?.code === 0 ? blob.stdout : null });
+    }
   }
-  return parts;
+  return { parts, unscanned };
 }
 
 /**
- * Counts-only safety check of one set's git capture: key-shaped text in any
- * patch, untracked file or unpushed commit (every destination: secrets never
- * join a set), and OptimuMedicine markers (personal sets only). Text that
- * could not be read counts as a hit.
+ * Counts-only safety check of one set's git capture: key-shaped content in
+ * any of it (every destination: secrets never join a set), and OptimuMedicine
+ * markers (personal sets only). Content that could not be read counts as a
+ * hit.
  *
- * `set.allowKeyShapesIn` lists "<repo>:<file>" pairs whose key-shaped text is
- * reviewed and public by design (a Firebase web config's API key ships in the
- * app's own pages). Only the key check is skipped there, nowhere else.
+ * `set.allowKeyShapesIn` lists "<repo>:<file>:<shape>" entries reviewed as
+ * public by design (a Firebase web config's API key ships in the app's own
+ * pages). Only that one shape is skipped, only in that one file; every other
+ * key shape is still checked there.
  */
 async function classifyCapture(home, set, captured) {
-  const allowed = new Set((set.allowKeyShapesIn ?? [])
-    .filter((entry) => entry.startsWith(`${captured.rel}:`))
-    .map((entry) => entry.slice(captured.rel.length + 1)));
+  const ignoreFor = new Map();
+  for (const entry of set.allowKeyShapesIn ?? []) {
+    const [repo, file, shape] = entry.split(":");
+    if (repo !== captured.rel || !file || !shape) continue;
+    ignoreFor.set(file, [...(ignoreFor.get(file) ?? []), shape]);
+  }
   let secrets = 0;
   let markers = 0;
-  for (const part of await repoText(home, captured)) {
-    if (part.text === null) {
+  const { parts, unscanned } = await repoContent(home, captured);
+  for (const part of parts) {
+    if (part.buffer === null) {
       secrets += 1;
       markers += 1;
       continue;
     }
-    if (!allowed.has(part.file) && hasSecretContent(Buffer.from(part.text))) secrets += 1;
-    if (hasWorkMarker(part.text)) markers += 1;
+    if (hasSecretContent(part.buffer, { ignore: ignoreFor.get(part.file) ?? [] })) secrets += 1;
+    if (!part.buffer.subarray(0, 8192).includes(0) && hasWorkMarker(part.buffer.toString("utf8"))) markers += 1;
   }
-  return { secrets, markers: set.destination === "personal" ? markers : 0 };
+  return { secrets, markers: set.destination === "personal" ? markers : 0, unscanned };
 }
 
 /**
@@ -696,7 +781,7 @@ async function classifyCapture(home, set, captured) {
  */
 export async function inspectGitSet(set, { home }) {
   const problems = [];
-  const result = { repos: 0, missing: 0, secrets: 0, markers: 0, bundleBytes: 0, problems };
+  const result = { repos: 0, missing: 0, secrets: 0, markers: 0, unscanned: 0, bundleBytes: 0, problems };
   for (const repoRel of set.git.repos) {
     if (!fs.existsSync(path.join(home, repoRel, ".git"))) {
       result.missing += 1;
@@ -708,6 +793,7 @@ export async function inspectGitSet(set, { home }) {
     const counts = await classifyCapture(home, set, captured);
     result.secrets += counts.secrets;
     result.markers += counts.markers;
+    result.unscanned += counts.unscanned;
   }
   return result;
 }
@@ -772,7 +858,9 @@ export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal 
  * every changed or untracked path. Read-only (--no-optional-locks).
  */
 export async function gitFingerprint(set, { home }) {
-  const hash = createHash("sha256").update(JSON.stringify({ name: set.name, repos: set.git.repos })).update("\0");
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ name: set.name, repos: set.git.repos, destination: set.destination, sensitivity: set.sensitivity }))
+    .update("\0");
   for (const repoRel of set.git.repos) {
     const repo = path.join(home, repoRel);
     if (!fs.existsSync(path.join(repo, ".git"))) {

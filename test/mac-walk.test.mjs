@@ -255,12 +255,32 @@ test("only environment templates are exempt from the secret-name rule", async ()
   assert.equal(isSecretName("client_secret.example"), true);
 });
 
-test("a placeholder count above the set's allowance is an unreadable failure", () => {
-  // EDEADLK and ETIMEDOUT cannot be produced on demand, so the allowance rule
-  // is checked through a set that allows none and a walk that reports none.
+test("only a folder with the dataless signature counts as a cloud placeholder", async () => {
+  const { isCloudPlaceholder } = await import("../scripts/mac-walk.mjs");
+  const timedOut = Object.assign(new Error("x"), { code: "ETIMEDOUT" });
+  const deadlock = Object.assign(new Error("x"), { code: "EDEADLK" });
+  assert.equal(isCloudPlaceholder("/a", timedOut, { flagsOf: () => 0x20 }), true);
+  assert.equal(isCloudPlaceholder("/a", deadlock, { flagsOf: () => 0x20 | 0x40 }), true);
+  assert.equal(isCloudPlaceholder("/a", timedOut, { flagsOf: () => 0 }), false, "no compressed flag: a real failure");
+  assert.equal(isCloudPlaceholder("/a", timedOut, { flagsOf: () => null }), false, "flags unreadable: a real failure");
+  assert.equal(isCloudPlaceholder("/a", Object.assign(new Error("x"), { code: "EACCES" }), { flagsOf: () => 0x20 }), false);
+});
+
+test("placeholders beyond the set's allowance fail the set", () => {
   const root = home("placeholder");
   write(root, "data/a.txt");
-  const walk = walkSet(tarSet(["data"], { placeholderAllowance: 0 }), { home: root });
-  assert.equal(walk.placeholders, 0);
-  assert.deepEqual(walk.unreadable, []);
+  fs.mkdirSync(path.join(root, "data/p1"));
+  fs.mkdirSync(path.join(root, "data/p2"));
+  fs.chmodSync(path.join(root, "data/p1"), 0o000);
+  fs.chmodSync(path.join(root, "data/p2"), 0o000);
+  // Unlistable folders stand in for placeholders; flagsOf says they carry the
+  // dataless signature, and the walk sees EACCES, which is never a placeholder.
+  try {
+    const walk = walkSet(tarSet(["data"], { placeholderAllowance: 1 }), { home: root, flagsOf: () => 0x20 });
+    assert.equal(walk.placeholders, 0);
+    assert.equal(walk.unreadable.length, 2, "EACCES stays unreadable whatever the flags");
+  } finally {
+    fs.chmodSync(path.join(root, "data/p1"), 0o755);
+    fs.chmodSync(path.join(root, "data/p2"), 0o755);
+  }
 });

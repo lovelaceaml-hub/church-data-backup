@@ -240,15 +240,16 @@ export const SETS = [
     // Reviewed 2026-10-02: the only key-shaped text in these repos is the
     // worship duty app's Firebase web config, whose API key is public by
     // design (it ships in the app's pages and is restricted in Firebase).
-    allowKeyShapesIn: ["Projects/worship-duty-app:firebase-config.js"],
+    allowKeyShapesIn: [
+      "Projects/worship-duty-app:firebase-config.js:google-api-key",
+      "Projects/worship-duty-app:sw.js:google-api-key",
+    ],
     git: {
       repos: [
         "Projects/worship-duty-app",
         "Projects/household-budget-dashboard",
-        "Projects/Archive/AI_Project_Operating_System",
         "Projects/preaching",
         "Projects/.runtime/preaching-companion-pilot",
-        "Projects/personal-flow",
         "Projects/mothers-love-world",
       ],
     },
@@ -316,7 +317,12 @@ export const SETS = [
     sensitivity: "phi-work",
     // The work repo's own worktrees are captured too, including the Codex
     // worktree under .codex/worktrees that holds edits found nowhere else.
-    git: { repos: [OM_RCM, OM, "Projects", "Projects/ai-usage-dashboard"] },
+    // The AI Project OS and Personal Flow repos joined on 2026-10-02: an
+    // unpushed AI OS guide and a Personal Flow worktree checklist mention
+    // OptimuMedicine work.
+    git: {
+      repos: [OM_RCM, OM, "Projects", "Projects/ai-usage-dashboard", "Projects/Archive/AI_Project_Operating_System", "Projects/personal-flow"],
+    },
   }),
   set({
     name: "om-rcm-runs",

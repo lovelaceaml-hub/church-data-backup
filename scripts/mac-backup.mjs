@@ -79,9 +79,11 @@ async function dryRun() {
         continue;
       }
       const count = walk.files.length + walk.sqliteDbs.length;
-      // A missing source fails the set, except in a frozen static set, whose
-      // seed copy stays on Drive (Section 5 reports that once, not nightly).
-      const missingFails = walk.missing.length > 0 && !set.static;
+      // A missing source fails the set, except in a static set that is already
+      // frozen (its seed copy verified on Drive and never pruned; Section 5
+      // reports that once, not nightly).
+      const frozen = set.static && state.sets?.[set.name]?.frozen === true;
+      const missingFails = walk.missing.length > 0 && !frozen;
       const bad = walk.unreadable.length > 0 || count === 0 || missingFails || (markers && markers.total > 0);
       if (bad) problems += 1;
       const prior = state.sets?.[set.name];

@@ -113,6 +113,33 @@ function runAsync(args, { timeoutMs = 10 * 60 * 1000, signal, lock } = {}) {
   });
 }
 
+/** Copy one file with /bin/cp (under the app's lock when given), killable like runAsync. */
+function runCopy(from, to, { lock, timeoutMs = 10 * 60 * 1000, signal } = {}) {
+  return new Promise((resolve, reject) => {
+    const command = lock ? "/usr/bin/lockf" : "/bin/cp";
+    const argv = lock ? ["-k", "-t", String(lock.waitSeconds ?? 600), lock.file, "/bin/cp", from, to] : [from, to];
+    const child = spawn(command, argv, { stdio: ["ignore", "ignore", "pipe"] });
+    child.stderr.resume();
+    const fail = (code, message) => {
+      child.kill("SIGKILL");
+      reject(Object.assign(new Error(message), { code }));
+    };
+    const timer = setTimeout(() => fail("SQLITE_TIMEOUT", "database copy timed out"), timeoutMs);
+    const onAbort = () => fail("ABORT_ERR", "database copy aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (code === 0) {
+        fs.chmodSync(to, 0o600);
+        resolve();
+      } else if (lock && code === 75) reject(Object.assign(new Error("database lock busy"), { code: "SQLITE_LOCK_BUSY" }));
+      else reject(Object.assign(new Error(`database copy failed (${code})`), { code: "SQLITE_FAILED" }));
+    });
+  });
+}
+
 /**
  * A consistent snapshot of a live database in a private temp folder, for the
  * Mac data job. `VACUUM INTO` copies the database inside ONE read
@@ -134,13 +161,35 @@ export async function snapshotSqliteFile(dbPath, { lock, timeoutMs, signal } = {
     try {
       await runAsync(["-readonly", dbPath, `VACUUM INTO '${quoted}'`], { timeoutMs, signal, lock });
     } catch (error) {
-      // A WAL database whose -shm does not exist yet (an idle app, an archived
+      // A WAL database whose -shm does not exist (an idle app, an archived
       // copy) cannot be opened with -readonly: SQLite may not create the -shm.
-      // Fall back to a normal open, exactly as the church job's .backup does;
-      // VACUUM INTO only reads the source.
+      // A normal open of the live file could run recovery or checkpoint it on
+      // close, which writes to the source. Instead the database and its WAL
+      // are copied into this private temp folder (under the app's lock when
+      // it has one) and the snapshot is taken from that copy. The source is
+      // re-checked afterwards; if it changed during the copy, the snapshot is
+      // refused rather than trusted.
       if (error.code !== "SQLITE_FAILED" || !/unable to open database file/.test(error.message)) throw error;
       fs.rmSync(tmpPath, { force: true });
-      await runAsync([dbPath, `VACUUM INTO '${quoted}'`], { timeoutMs, signal, lock });
+      const stamp = (file) => {
+        try {
+          const stat = fs.statSync(file);
+          return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+        } catch {
+          return "absent";
+        }
+      };
+      const before = [stamp(dbPath), stamp(`${dbPath}-wal`)].join("|");
+      const copy = path.join(dir, "source.db");
+      await runCopy(dbPath, copy, { lock, timeoutMs, signal });
+      if (fs.existsSync(`${dbPath}-wal`)) await runCopy(`${dbPath}-wal`, `${copy}-wal`, { lock, timeoutMs, signal });
+      if ([stamp(dbPath), stamp(`${dbPath}-wal`)].join("|") !== before) {
+        throw Object.assign(new Error("database changed while it was being copied"), { code: "SQLITE_CHANGED" });
+      }
+      await runAsync([copy, `VACUUM INTO '${quoted}'`], { timeoutMs, signal });
+      fs.rmSync(copy, { force: true });
+      fs.rmSync(`${copy}-wal`, { force: true });
+      fs.rmSync(`${copy}-shm`, { force: true });
     }
     fs.chmodSync(tmpPath, 0o600);
     const integrity = (await runAsync([tmpPath, "PRAGMA integrity_check;"], { timeoutMs, signal })).trim() === "ok";
