@@ -620,7 +620,7 @@ Reviewers: controller=Claude Opus 5.5 · high; independent=gpt-6-sol · high · 
 Hygiene: Gemini 3.8 Flash (Low) sweep before review
 
 **Do, per answer:**
-- **Q1**
+- **Q1** (answered 2026-10-02; see Build log: one Drive folder for all Plaud recordings, which replaces the options below)
   - A: enable plaud-audio and plaud-transcripts-july.
   - B: the same, but leave out recordings filed in Plaud folders flagged `audio_offsite = 0`. Find them with a read-only query (`sqlite3 -readonly`) of folder flags and audio paths only, never transcripts.
 - **Q2**
@@ -742,7 +742,10 @@ An Opus 5.5 · high read-only critic reviewed the draft against the real code an
 
 - 2026-10-02: Lane 0 critique ran (Opus 5.5 · high, read-only): 2 blockers, 9 major, 11 minor, 7 missing or misrouted data sets. All accepted and mapped to sections in "Lane 0 findings" above.
 - 2026-10-02: controller decisions: Q3 = B (pre-scrub database not backed up; its content was removed on purpose), Q5 = B (AI OS notes stay on this Mac as they say), Q6 = A (personal-plaud.db nightly copy moves to the Work destination; older church-folder copies stay until Anthony decides).
-- 2026-10-02: Anthony's answers for Q1, Q2, Q4 and the implementation mode: pending (asked in the planning chat).
+- 2026-10-02: Anthony's answers (planning chat): **mode = Full project**.
+  - **Q1, in his words: "Just put it all in one folder in drive for all plaud recordings."** Section 9 implements this instead of the plaud-audio mirror and the work-only routing: every Plaud recording, including the ones filed in work folders flagged `audio_offsite = 0`, plus the July `~/Plaud Transcripts` folder (as a subfolder), lands in the ONE existing Drive folder `My Drive/Automation/Backups/personal-plaud-audio`, in the same playable format Personal Plaud already uses there (6 plain .mp3 files today). Prefer extending Personal Plaud's own audio-offsite feature (`/Users/anthony/Projects/personal-plaud/app/config.py`, its SETUP-GUIDE) over a second mechanism; Personal Plaud is a live app, so follow its AGENTS.md, run its tests, and do not change its transcription or deletion behavior. This is Anthony's explicit choice and overrides the earlier local-only flag and the Work/OptimuMedicine routing for recordings only.
+  - **Q2, in his words: "Only in Google Drive."** Read as: yes, back up all three chat histories (Claude Chat Archive, Codex sessions, Antigravity), to Google Drive only (no other service), in the Work/OptimuMedicine destination as planned because they mix work data. If the Section 9 chat finds this reading doubtful (for example he meant moving chats off the Mac), ask Anthony one question before building it.
+  - **Q4: both** (renders and 3D models; mlw-renders enabled).
 
 ## Noticed, not part of this plan
 
