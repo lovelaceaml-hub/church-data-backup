@@ -1,9 +1,18 @@
 # Church Data Backup — User Manual
 
-Every night at 3:30 AM this makes an encrypted copy of everything your church apps store, keeps
-it on this Mac, and puts a second copy in your Google Drive. You do not have to do anything.
+Two backups run by themselves every night. You do not have to do anything.
 
-## What it protects
+| When | What | Where the copies go |
+|---|---|---|
+| 3:30 AM | Your church apps' databases and Personal Plaud | This Mac (`~/Backups/church-data/`) and Google Drive (`My Drive/Automation/Backups/church-data`) |
+| 4:30 AM | The data on this Mac that exists nowhere else | Google Drive: personal and church items in `My Drive/Automation/Backups/mac-data`, anything to do with OptimuMedicine in `My Drive/Work/OptimuMedicine/Backups/mac-work-data` |
+
+Since October 2, 2026 the copies are **plain files**, not locked: you asked for no passphrase.
+They are readable by anyone who can open your Google Drive, so your Drive sign-in is what
+protects them. (The church copies from before October 2 are still locked; the key for those
+stays in this Mac's Keychain, and `npm run verify` opens them for you.)
+
+## 3:30 AM: the church apps
 
 | Database | What would be lost without it |
 |---|---|
@@ -11,66 +20,74 @@ it on this Mac, and puts a second copy in your Google Drive. You do not have to 
 | Morning Prayer Gathering | The schedule, members and sign-ups |
 | Study Rooms | Bookings and the private notes only admins can see |
 | Exhibition Tours | Tours, exhibitions and bookings |
-| LV Zion database (LV Zion app, LV Mission, Mother's Love, Bible Study Tracker, Academy Quiz) | Partner assignments, locations, sign-ups, contacts, all quiz work — *and everyone's logins* |
+| LV Zion database (LV Zion app, LV Mission, Mother's Love, Bible Study Tracker, Academy Quiz) | Partner assignments, locations, sign-ups, contacts, all quiz work, and everyone's logins |
+| Personal Plaud | Transcripts, to-dos and memories |
 
-The last two are Supabase databases on the free plan, which takes **no backups at all**. If a
-table were dropped there, the data would simply be gone.
+The Mac keeps 14 nightly and 8 weekly copies of each. Google Drive keeps every copy.
 
-## Where the copies are
+## 4:30 AM: this Mac's own data
 
-- **On this Mac:** `~/Backups/church-data/` — locked so only your account can read it.
-- **In Google Drive:** `My Drive/Backups/church-data/` — so losing the Mac does not lose the backups.
+What it covers, in plain words:
 
-Both hold **14 nightly copies** and **8 weekly copies** of each database, then the oldest roll off.
+- **App settings and job state** your automations depend on (church announcements, Docs Scout,
+  the song tools, the alerts and heartbeats).
+- **Small local databases**: the Preaching Companion pilot contacts, Personal Flow, the Codex
+  app, AI usage history, the Browser Shield archive.
+- **Exhibition panel files**, AI-made pictures and videos, and the concert packages. Pictures
+  and videos are copied as **ordinary files** you can open straight from Drive.
+- **Code that never reached GitHub** (unpushed commits and unsaved edits in your projects).
+- **Claude and Codex memories and plans.**
+- **The OptimuMedicine work folders**, including the old project's archive (copied without
+  anyone opening it). These go only to the Work folder in Drive.
 
-Everything is encrypted with AES-256 before it leaves memory. Google can only see an unreadable
-blob. Nobody without your passphrase can read any of it — **including you**, which is why the
-passphrase must live in your password manager and not only on this Mac.
+What it leaves out on purpose:
 
-## Checking a backup yourself
+- Passwords, keys, tokens and sign-in files, wherever they are.
+- Things that can be rebuilt (downloaded tools, caches, build output).
+- Things already backed up elsewhere: Desktop, Documents and Photos (iCloud), both OneDrives,
+  code already on GitHub, the church databases (3:30 AM job), Money Desk (its own backup).
+- Signal's message history and the Apple Music library: you chose to leave these out for now.
+
+How much is kept: nightly items keep 14 daily copies plus one a week for 8 weeks; weekly items
+keep 8; one-time archives keep their first copy forever. Something that has not changed is not
+copied again. A file you delete from the Mac is **never** deleted from Drive because of that.
+
+## Checking it yourself
 
 ```bash
-cd ~/Projects/church-data-backup && npm run verify
+cd ~/Projects/church-data-backup
+npm run mac:status    # last night's Mac backup, in one screen
+npm run mac:verify    # opens the newest copy of everything and checks it
+npm run verify        # the same for the church backup
 ```
 
-It decrypts the newest backup of each database and prints what is inside — collection by
-collection, table by table. If it prints counts, your backups are real.
+Watchman checks both every morning and only messages you if something is wrong.
 
-## If you ever need to actually restore
+## If you ever need something back
 
-**Stop and ask Claude.** Restoring is the one operation here that can destroy live data, and it
-should be done deliberately with someone watching. The tool refuses to overwrite anything without
-an explicit confirmation phrase, on purpose.
+**Ask Claude.** Restores only ever go into a private practice folder
+(`~/Backups/mac-data/rehearsal/`) so nothing on your Mac is overwritten by accident; copying a
+file back to its real place is a separate step you approve. For pictures and videos you can also
+just open Google Drive and download the file.
 
-There are two modes:
-
-- **Rehearsal** — writes the backup into scratch collections alongside the real ones, so you can
-  confirm it works without touching anything live. This is what was done to prove the backup is
-  genuine, and it can be repeated any time.
-- **Real restore** — replaces live data. Requires a deliberate confirmation phrase that you would
-  have to be told; it cannot happen by accident or by running the wrong command.
-
-## Has it been tested?
-
-Yes — see [RESTORE-REHEARSAL.md](RESTORE-REHEARSAL.md). An untested backup is a guess. This one
-was restored and checked document-by-document against the live data on July 28, 2026.
+Church databases: the restore tool refuses to overwrite live data without a deliberate
+confirmation phrase, on purpose.
 
 ## If something goes wrong
 
-The Watchman checks this every morning and messages you only if it stops working, so you should
-not need to remember anything. To look yourself:
-
-If Google Drive is signed out or unmounted at 3:30 AM, the local encrypted backup still completes.
-The job retries the Drive copy three times, then marks the run failed so Watchman can alert you. It
-does not throw away older local backups while Drive is unavailable; the next healthy night catches
-up every retained encrypted file automatically.
+If Google Drive is signed out or unmounted, the copies still complete on the Mac, the Drive step
+is retried, the night is marked failed so Watchman tells you, and nothing local is deleted until
+Drive has caught up. If a Drive step ever hangs, it is stopped at its deadline (before 7:30 AM)
+and reported, instead of blocking the next night.
 
 ```bash
-tail -20 ~/Library/Logs/church-data-backup/backup.log
+tail -40 ~/Library/Logs/church-data-backup/backup.log
+tail -40 ~/Library/Logs/mac-data-backup/backup.log
 ```
 
-Run it by hand at any time:
+Run either one by hand:
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.anthony.church-data-backup
+launchctl kickstart -k gui/$(id -u)/com.anthony.mac-data-backup
 ```

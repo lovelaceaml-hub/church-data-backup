@@ -9,7 +9,7 @@ import { TEST_ROOT } from "./_isolate.mjs";
 
 import { loadLedger } from "../scripts/lib.mjs";
 import { walkSet } from "../scripts/mac-walk.mjs";
-import { copyMirrorFile, mirrorKey, mirrorSetOf, planMirror } from "../scripts/mac-mirror.mjs";
+import { copyMirrorFile, mirrorKey, mirrorRelOf, mirrorSetOf, planMirror } from "../scripts/mac-mirror.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
 const set = { name: "media-libraries", kind: "mirror", destination: "personal", sensitivity: "personal", sources: ["Pictures", ".codex/generated_images"], exclude: [], mirror: { settleHours: 24 } };
@@ -41,7 +41,7 @@ async function night(f, { budgetBytes = 1e12, now = Date.now() } = {}) {
   return { plan, outcomes };
 }
 
-test("media land in Drive as ordinary files under the set's folder, with dot folders renamed", async () => {
+test("media land in Drive as ordinary files under the set's folder, with dot names encoded", async () => {
   const f = fixture("layout");
   const bytes = crypto.randomBytes(5000);
   write(f.home, "Pictures/AI Images/holiday photo.png", bytes);
@@ -49,10 +49,10 @@ test("media land in Drive as ordinary files under the set's folder, with dot fol
   const { outcomes } = await night(f);
   assert.equal(outcomes.filter((item) => item.copied).length, 2);
   assert.ok(fs.readFileSync(path.join(f.drive, "media-libraries/Pictures/AI Images/holiday photo.png")).equals(bytes));
-  assert.ok(fs.existsSync(path.join(f.drive, "media-libraries/_codex/generated_images/cover.png")));
+  assert.ok(fs.existsSync(path.join(f.drive, "media-libraries/%2Ecodex/generated_images/cover.png")));
   const ledger = loadLedger(f.ledgerPath).ledger;
   assert.equal(ledger["media-libraries/Pictures/AI Images/holiday photo.png"].sha256, crypto.createHash("sha256").update(bytes).digest("hex"));
-  assert.equal(mirrorKey("media-libraries", ".codex/x/y.png"), "media-libraries/_codex/x/y.png");
+  assert.equal(mirrorKey("media-libraries", ".codex/x/y.png"), "media-libraries/%2Ecodex/x/y.png");
   assert.equal(mirrorSetOf("media-libraries/Pictures/a.png", ["media-libraries"]), "media-libraries");
   assert.equal(mirrorSetOf("mac-20261002T000000000Z-app-state.tar.gz", ["media-libraries"]), null);
 });
@@ -160,4 +160,45 @@ test("a Drive copy that reads back wrong is never recorded", async () => {
   const corruptRead = (target) => Buffer.concat([fs.readFileSync(target), Buffer.from("x")]);
   await assert.rejects(copyMirrorFile(f.home, file, { offsiteDir: f.drive, ledgerPath: f.ledgerPath, readFile: corruptRead }), (error) => error.code === "MIRROR_MISMATCH");
   assert.equal(loadLedger(f.ledgerPath).ledger["media-libraries/Pictures/a.png"], undefined);
+});
+
+// ---- review of the rework
+
+test("the Drive path encoding is reversible, so two names can never collide", () => {
+  const names = [".foo/a.png", "_foo/a.png", "%2Efoo/a.png", "a%b/c.png"];
+  const keys = names.map((rel) => mirrorKey("media", rel));
+  assert.equal(new Set(keys).size, names.length);
+  for (const [index, key] of keys.entries()) assert.equal(mirrorRelOf(key), names[index]);
+});
+
+test("a replacement that reads back wrong never displaces the proven copy", async () => {
+  const f = fixture("replace");
+  const first = crypto.randomBytes(700);
+  write(f.home, "Pictures/a.png", first);
+  await night(f);
+  write(f.home, "Pictures/a.png", crypto.randomBytes(700), 2);
+  const [file] = planMirror(set, walkSet(set, { home: f.home }), loadLedger(f.ledgerPath).ledger, { budgetBytes: 1e9 }).todo;
+  const corruptRead = (target) => Buffer.concat([fs.readFileSync(target), Buffer.from("x")]);
+  await assert.rejects(copyMirrorFile(f.home, file, { offsiteDir: f.drive, ledgerPath: f.ledgerPath, readFile: corruptRead }));
+  assert.ok(fs.readFileSync(path.join(f.drive, "media-libraries/Pictures/a.png")).equals(first), "the proven copy is still there");
+  assert.deepEqual(fs.readdirSync(path.join(f.drive, "media-libraries/Pictures")), ["a.png"], "no temp file left");
+});
+
+test("a Drive copy that went missing is copied again, not called up to date", async () => {
+  const f = fixture("missing");
+  write(f.home, "Pictures/a.png", crypto.randomBytes(300));
+  await night(f);
+  fs.rmSync(path.join(f.drive, "media-libraries/Pictures/a.png"));
+  const walk = walkSet(set, { home: f.home });
+  const plan = planMirror(set, walk, loadLedger(f.ledgerPath).ledger, { budgetBytes: 1e9, existsOnDrive: (key) => fs.existsSync(path.join(f.drive, key)) });
+  assert.equal(plan.todo.length, 1);
+  assert.equal(plan.missingOnDrive, 1);
+});
+
+test("the oversized-first-file allowance can be withheld (it is shared across sets and destinations)", () => {
+  const home = scratch("oversized");
+  write(home, "Pictures/huge.mov", Buffer.alloc(5000), 10);
+  const plan = planMirror(set, walkSet(set, { home }), {}, { budgetBytes: 1000, oversizedAllowed: false });
+  assert.equal(plan.todo.length, 0);
+  assert.equal(plan.deferred, 1);
 });

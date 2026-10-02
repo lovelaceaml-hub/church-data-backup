@@ -154,3 +154,35 @@ test("a snapshot staged in the wrong destination folder stops that destination's
   assert.equal(report.syncOk, false);
   assert.equal(fs.existsSync(f.env.MAC_BACKUP_WORK_OFFSITE) && fs.readdirSync(f.env.MAC_BACKUP_WORK_OFFSITE).length > 0, false, "nothing reached the work folder");
 });
+
+test("pruning refuses when the newest kept copy's manifest no longer matches its recorded hash", () => {
+  const dir = scratch("newest-manifest");
+  const ledgerPath = path.join(dir, ".ledger.json");
+  const data = [0, 1].map((night) => snapshotName({ stamp: snapshotStamp(new Date(BASE + night * DAY)), set: "notes", ext: "tar.gz" }));
+  const rows = {};
+  putProven(dir, [...data, ...data.map(manifestNameFor)], rows);
+  saveLedgerAtomic(ledgerPath, rows);
+  // Same size and mtime, different bytes: only a re-hash can tell.
+  const target = path.join(dir, manifestNameFor(data[1]));
+  const stat = fs.statSync(target);
+  fs.writeFileSync(target, "X".repeat(stat.size));
+  fs.utimesSync(target, stat.atime, stat.mtime);
+  const groups = [{ keep: [{ name: data[1], date: new Date(BASE + DAY).toISOString() }], drop: [{ name: data[0], date: new Date(BASE).toISOString() }] }];
+  const result = pruneOffsite({ offsiteDir: dir, ledgerPath, ownsName: (name) => Boolean(snapshotGroupKey(name)), groupKey: snapshotGroupKey, groups, isUploaded: () => true, companionsOf: (name) => [manifestNameFor(name)] });
+  assert.deepEqual(result.deleted, []);
+  assert.ok(result.held.some((item) => item.reason === "newest_digest_mismatch"));
+});
+
+test("a state file damaged before a run is set aside and pruning stays blocked, red, until it is recovered", () => {
+  const f = fixture("damaged-before");
+  run(f, BASE);
+  fs.writeFileSync(path.join(f.env.MAC_BACKUP_DIR, "state.json"), "{ damaged");
+  const next = run(f, BASE + DAY);
+  assert.equal(next.beat.ok, false);
+  assert.match(next.beat.detail, /offsite step error/);
+  const state = JSON.parse(fs.readFileSync(path.join(f.env.MAC_BACKUP_DIR, "state.json"), "utf8"));
+  assert.equal(state.pruneBlocked, "STATE_DAMAGED");
+  assert.ok(fs.readdirSync(f.env.MAC_BACKUP_DIR).some((name) => name.startsWith("state.json.damaged-")), "the damaged file is kept for recovery");
+  const later = run(f, BASE + 2 * DAY);
+  assert.equal(later.beat.ok, false, "still blocked the next night");
+});

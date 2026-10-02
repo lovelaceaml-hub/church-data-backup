@@ -66,7 +66,7 @@ if (overwrite && onlyTables.length) {
   die("--only-table is rehearsal-only. A live restore must use the complete encrypted snapshot.");
 }
 
-// A .sqlite.enc file is not JSON — it is the database file itself, decrypted
+// A .sqlite (or older .sqlite.enc) file is not JSON — it is the database file itself, read
 // and inspected inside restoreSqlite() below instead.
 const isSqlite = /\.sqlite(\.enc)?$/.test(file);
 const snapshot = isSqlite ? null : JSON.parse(readBackupFile(file).toString("utf8"));

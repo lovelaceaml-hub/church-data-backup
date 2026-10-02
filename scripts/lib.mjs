@@ -1338,7 +1338,7 @@ export function pruneOffsite({
         continue;
       }
       const newest = [...group.keep].sort(newestFirst)[0];
-      if (!digestMatches(newest.name)) {
+      if (![newest.name, ...companionsOf(newest.name)].every((name) => digestMatches(name))) {
         held.push({ name: doomed.name, reason: "newest_digest_mismatch" });
         continue;
       }

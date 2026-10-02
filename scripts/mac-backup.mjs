@@ -89,6 +89,36 @@ function loadState() {
   }
 }
 
+/**
+ * The state for a real run. If the file is damaged, or missing while Drive
+ * already holds this job's snapshots, its seeds, git anchors, shrink holds and
+ * clock history are gone: the damaged file is kept aside and pruning stays
+ * blocked (`pruneBlocked`) until someone recovers the state and clears it
+ * (Section 5 review). Snapshots and copies still run every night.
+ */
+function loadRunState() {
+  const file = path.join(MAC_BACKUP_DIR, "state.json");
+  let raw = null;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (raw !== null) {
+    try {
+      const state = JSON.parse(raw);
+      if (state && typeof state === "object" && state.sets && typeof state.sets === "object") return state;
+    } catch {
+      // damaged, handled below
+    }
+    const aside = `${file}.damaged-${Date.now()}`;
+    fs.renameSync(file, aside);
+    return { sets: {}, nights: {}, pruneBlocked: "STATE_DAMAGED" };
+  }
+  const owned = Object.values(DESTINATIONS).some((dest) => Object.keys(loadLedger(dest.ledgerPath).ledger).length > 0);
+  return owned ? { sets: {}, nights: {}, pruneBlocked: "STATE_LOST" } : { sets: {}, nights: {} };
+}
+
 async function dryRun() {
   const state = loadState();
   let problems = 0;
@@ -245,7 +275,8 @@ async function realRun() {
   };
   const written = [];
 
-  const state = loadState();
+  const state = loadRunState();
+  if (state.pruneBlocked) summary.pruneBlocked = state.pruneBlocked;
   state.version = 1;
   state.sets ??= {};
   state.nights ??= {};
@@ -459,13 +490,26 @@ async function realRun() {
   const offsiteCap = Number(env.MAC_BACKUP_OFFSITE_TIMEOUT_MS ?? 60 * 60 * 1000);
   fs.mkdirSync(path.dirname(MAC_LOCK_FILE), { recursive: true, mode: 0o700 });
   let budgetLeft = Math.max(0, budget - used);
+  // One file larger than the whole budget may go per night, and only if
+  // nothing else has used the budget yet.
+  let oversizedAllowed = used === 0;
   for (const dest of Object.values(DESTINATIONS)) {
-    const remaining = Math.max(60_000, deadline - clock());
+    const remaining = deadline - clock();
+    if (remaining < 60_000) {
+      // No Drive step starts after the deadline (Section 5 review).
+      summary.destinations.push({ name: dest.name, syncOk: false, timedOut: true, errors: 1, errorCodes: ["offsite:DEADLINE_PASSED"] });
+      continue;
+    }
     const timeoutMs = Math.min(remaining, offsiteCap + lockWaitSeconds * 1000);
     const wait = Math.max(0, Math.min(lockWaitSeconds, Math.floor((timeoutMs - 60_000) / 1000)));
     const child = await runNodeChild({
       script: fileURLToPath(new URL("./mac-offsite.mjs", import.meta.url)),
-      args: ["--dest", dest.name, "--budget-bytes", String(budgetLeft), ...(DEEP_VERIFY ? ["--deep-verify"] : [])],
+      args: [
+        "--dest", dest.name,
+        "--budget-bytes", String(budgetLeft),
+        ...(oversizedAllowed ? ["--oversized-allowed"] : []),
+        ...(DEEP_VERIFY ? ["--deep-verify"] : []),
+      ],
       wrap: ["/usr/bin/lockf", "-s", "-k", "-t", String(wait), MAC_LOCK_FILE],
       timeoutMs,
     });
@@ -474,6 +518,7 @@ async function realRun() {
     report.lockBusy = !child.timedOut && child.code === LOCK_BUSY_STATUS;
     if (report.timedOut) beat(false, `offsite phase timed out (${dest.name})`);
     budgetLeft = Math.max(0, budgetLeft - (report.mirrorBytes ?? 0));
+    if ((report.mirrorBytes ?? 0) > 0) oversizedAllowed = false;
     summary.seedingBytes += report.seedingBytes ?? 0;
     for (const mirror of report.mirror ?? []) {
       const record = mirrorRecords.get(mirror.name);

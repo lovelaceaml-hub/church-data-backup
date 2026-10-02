@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Prove a backup is real: decrypt it and count what is inside.
+ * Prove a backup is real: open it (decrypting an older .enc copy) and count what is inside.
  *
  *   node scripts/verify.mjs                  # verify today's newest of each source
  *   node scripts/verify.mjs <file.json>      # verify one specific file (.json, .sqlite, or an older .enc)
@@ -126,6 +126,6 @@ for (const file of files) {
 }
 
 console.log(
-  `\n${bad ? `${bad} of ${files.length} file(s) FAILED verification` : `All ${files.length} file(s) decrypt and contain data`}`
+  `\n${bad ? `${bad} of ${files.length} file(s) FAILED verification` : `All ${files.length} file(s) open and contain data`}`
 );
 process.exit(bad ? 1 : 0);

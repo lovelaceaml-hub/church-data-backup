@@ -37,6 +37,7 @@ const valueOf = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : 
 const destName = valueOf("--dest");
 const DEEP = args.includes("--deep-verify");
 const budgetBytes = Number(valueOf("--budget-bytes") ?? 4096 * 1024 * 1024);
+let oversizedAllowed = args.includes("--oversized-allowed");
 const env = process.env;
 // Test hooks are honoured only in a synthetic test home (Section 5 review).
 const testHook = (name) => (TEST_MODE ? env[name] : undefined);
@@ -170,7 +171,12 @@ for (const set of sets.filter((item) => item.kind === "mirror" && isEnabled(item
         if (markers.total > 0) throw Object.assign(new Error("work material in a personal set"), { code: "WORK_MARKER" });
       }
       const ledger = loadLedger(dest.ledgerPath).ledger;
-      const plan = planMirror(set, walk, ledger, { budgetBytes: Math.max(0, budgetLeft), now });
+      const plan = planMirror(set, walk, ledger, {
+        budgetBytes: Math.max(0, budgetLeft),
+        now,
+        existsOnDrive: (key) => fs.existsSync(path.join(dest.offsiteDir, key)),
+        oversizedAllowed,
+      });
       result.upToDate = plan.upToDate;
       result.settling = plan.settling;
       result.deferred = plan.deferred;
@@ -181,6 +187,7 @@ for (const set of sets.filter((item) => item.kind === "mirror" && isEnabled(item
           result.copied += 1;
           budgetLeft -= outcome.bytes;
           report.mirrorBytes += outcome.bytes;
+          oversizedAllowed = false;
         } else if (outcome.adopted) {
           result.adopted += 1;
         }
@@ -285,10 +292,11 @@ try {
 }
 const maxRunAt = Date.parse(state?.nights?.maxRunAt ?? "");
 if (!state) report.pruneSkipped = "STATE_UNREADABLE";
+else if (state.pruneBlocked) report.pruneSkipped = state.pruneBlocked;
 else if (Number.isFinite(maxRunAt) && now < maxRunAt) report.pruneSkipped = "CLOCK_BACKWARD";
-if (report.pruneSkipped === "STATE_UNREADABLE") {
+if (report.pruneSkipped && report.pruneSkipped !== "CLOCK_BACKWARD") {
   report.errors += 1;
-  report.errorCodes.push("prune:STATE_UNREADABLE");
+  report.errorCodes.push(`prune:${report.pruneSkipped}`);
 }
 if (!report.pruneSkipped) {
   await step("prune", async () => {
@@ -341,6 +349,9 @@ await step("reread", async () => {
   report.oldestReadDays = result.oldestDays;
   for (const failure of result.failures) report.errorCodes.push(`reread:${failure.code}`);
   report.errors += result.failures.length;
+  // A copy the ledger knows about but Drive no longer has is a failure.
+  if (result.missing.length) report.errorCodes.push(`reread:MISSING_ON_DRIVE`);
+  report.errors += result.missing.length;
 });
 
 finish();

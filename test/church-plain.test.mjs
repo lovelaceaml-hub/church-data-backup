@@ -6,7 +6,9 @@ import test from "node:test";
 // Must come before the lib.mjs import; see test/_isolate.mjs for why.
 import { TEST_ROOT } from "./_isolate.mjs";
 
-import { isChurchBackupName, loadLedger, readBackupFile, rotate, syncOffsiteOnce, writePlainTo } from "../scripts/lib.mjs";
+import { encryptTo, isChurchBackupName, loadLedger, readBackupFile, rotate, syncOffsiteOnce, writePlainTo } from "../scripts/lib.mjs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 function scratch(label) {
   return fs.mkdtempSync(path.join(TEST_ROOT, `${label}-`));
@@ -63,4 +65,20 @@ test("the church offsite sync copies plain and older encrypted backups, and neve
     "daily-2026-10-03-personal-plaud.sqlite",
   ]);
   assert.equal(Object.keys(loadLedger(ledgerPath).ledger).length, 3);
+});
+
+test("church verify opens both a plain copy and an older encrypted copy", () => {
+  const dir = scratch("verify-mixed");
+  const pass = "test-passphrase-not-a-secret";
+  const snapshot = { kind: "firestore", version: 1, project: "demo", counts: { collections: 1, documents: 1 }, collections: { notes: [{ id: "a" }] } };
+  writePlainTo(path.join(dir, "daily-2026-10-03-demo.json"), Buffer.from(JSON.stringify(snapshot)));
+  encryptTo(path.join(dir, "daily-2026-10-01-old.json.enc"), Buffer.from(JSON.stringify(snapshot)), pass);
+  assert.equal(readBackupFile(path.join(dir, "daily-2026-10-03-demo.json")).length > 0, true);
+  const scripts = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts");
+  const result = spawnSync(process.execPath, [path.join(scripts, "verify.mjs"), "--all"], {
+    env: { ...process.env, CHURCH_BACKUP_DIR: dir, BACKUP_PASSPHRASE: pass },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /All 2 file\(s\) open and contain data/);
 });

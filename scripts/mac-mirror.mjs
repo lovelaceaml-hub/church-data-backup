@@ -5,8 +5,9 @@
  *
  *   <destination folder>/<set>/<the file's path under HOME>
  *
- * (a leading dot in a folder name becomes "_", because Drive hides dot
- * folders). Since 2026-10-02 nothing is encrypted (Anthony's decision), which
+ * (a leading dot in a name becomes "%2E" and every "%" becomes "%25", because
+ * Drive hides dot folders; the encoding is reversible, so two different files
+ * can never share a Drive path). Since 2026-10-02 nothing is encrypted (Anthony's decision), which
  * made the earlier object names, index files and per-object headers
  * unnecessary.
  *
@@ -32,7 +33,12 @@ import { openNoFollow } from "./mac-snapshot.mjs";
 
 /** The ledger key, which is also the path under the destination folder. */
 export function mirrorKey(setName, rel) {
-  return [setName, ...rel.split("/").map((segment) => segment.replace(/^\./, "_"))].join("/");
+  return [setName, ...rel.split("/").map((segment) => segment.replace(/%/g, "%25").replace(/^\./, "%2E"))].join("/");
+}
+
+/** The inverse of mirrorKey's path encoding (for restores). */
+export function mirrorRelOf(key) {
+  return key.split("/").slice(1).map((segment) => segment.replace(/^%2E/, ".").replace(/%25/g, "%")).join("/");
 }
 
 /** The mirror set a ledger key belongs to, or null. */
@@ -49,14 +55,27 @@ export function sourceStamp(stat) {
  * Which files to copy tonight: changed since their last verified copy (the
  * ledger row's source stamp), settled, oldest first, within the budget.
  */
-export function planMirror(set, walk, ledger, { budgetBytes, now = Date.now(), settleHours = set.mirror?.settleHours ?? 24, onDrive } = {}) {
+export function planMirror(set, walk, ledger, {
+  budgetBytes,
+  now = Date.now(),
+  settleHours = set.mirror?.settleHours ?? 24,
+  onDrive,
+  // A file whose Drive copy has gone missing is copied again, not "up to date".
+  existsOnDrive = () => true,
+  // The one file per night allowed to exceed the whole budget, shared by every
+  // mirror set of both destinations (Section 5 review).
+  oversizedAllowed = true,
+} = {}) {
   const plan = { todo: [], upToDate: 0, settling: 0, deferred: 0, deferredBytes: 0, skippedOnDrive: 0, bytes: 0 };
   const files = walk.files.filter((file) => file.type === "file").sort((a, b) => a.mtimeMs - b.mtimeMs || (a.rel < b.rel ? -1 : 1));
   for (const file of files) {
     const key = mirrorKey(set.name, file.rel);
     if (ledger[key]?.sourceStamp === sourceStamp(file)) {
-      plan.upToDate += 1;
-      continue;
+      if (existsOnDrive(key)) {
+        plan.upToDate += 1;
+        continue;
+      }
+      plan.missingOnDrive = (plan.missingOnDrive ?? 0) + 1;
     }
     if (onDrive?.(file.rel, file.size)) {
       plan.skippedOnDrive += 1;
@@ -66,7 +85,8 @@ export function planMirror(set, walk, ledger, { budgetBytes, now = Date.now(), s
       plan.settling += 1;
       continue;
     }
-    if (plan.todo.length > 0 && plan.bytes + file.size > budgetBytes) {
+    const firstAndAllowed = plan.todo.length === 0 && oversizedAllowed;
+    if (plan.bytes + file.size > budgetBytes && !firstAndAllowed) {
       plan.deferred += 1;
       plan.deferredBytes += file.size;
       continue;
@@ -167,11 +187,20 @@ export async function copyMirrorFile(home, file, { offsiteDir, ledgerPath, now =
     fs.rmSync(temp, { force: true });
     return { changed: true };
   }
-  fs.renameSync(temp, target);
-  // A genuine read of the Drive copy, as for every other ledger row.
-  if (fileDigest(target, readFile) !== sha256) {
+  // A genuine read of the new Drive copy BEFORE it replaces the previous one,
+  // so a bad copy never displaces a proven one (Section 5 review).
+  let readBack;
+  try {
+    readBack = fileDigest(temp, readFile);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  if (readBack !== sha256) {
+    fs.rmSync(temp, { force: true });
     throw Object.assign(new Error("a mirror copy did not read back correctly"), { code: "MIRROR_MISMATCH" });
   }
+  fs.renameSync(temp, target);
   writeRow(fs.statSync(target), sha256);
   return { copied: true, bytes };
 }

@@ -33,7 +33,7 @@ import { fileDigest, loadLedger, readStoredStream } from "./lib.mjs";
 import { DESTINATIONS, MAC_BACKUP_DIR, MAC_HOME, SETS } from "./mac-sets.mjs";
 import { killGroup, manifestNameFor, parseSnapshotName, readManifest, runCapture } from "./mac-snapshot.mjs";
 import { inspectSqliteFile } from "./sqlite.mjs";
-import { mirrorSetOf } from "./mac-mirror.mjs";
+import { mirrorRelOf, mirrorSetOf } from "./mac-mirror.mjs";
 
 export const REHEARSAL_MARKER = ".mac-rehearsal";
 export const REHEARSAL_ROOT = path.join(MAC_BACKUP_DIR, "rehearsal");
@@ -276,7 +276,7 @@ async function rehearseMirror(set, dir, { match, object }) {
   for (const key of chosen) {
     const source = path.join(dest.offsiteDir, key);
     if (!fs.existsSync(source)) refuse("a mirrored file named in the ledger was not found on Drive");
-    const out = path.join(dir, `file-${String(restored + 1).padStart(3, "0")}`, set.destination === "work" ? "file" : key);
+    const out = path.join(dir, `file-${String(restored + 1).padStart(3, "0")}`, set.destination === "work" ? "file" : mirrorRelOf(key));
     fs.mkdirSync(path.dirname(out), { recursive: true, mode: 0o700 });
     const temp = `${out}.partial-${process.pid}`;
     fs.copyFileSync(source, temp);
