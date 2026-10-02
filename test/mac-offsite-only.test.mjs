@@ -111,17 +111,32 @@ test("minAgeMs can differ per name (snapshots 30 days, mirror objects 90)", () =
   assert.equal(result.due, 1);
 });
 
-test("a read without a confirmed eviction checks the bytes but never refreshes the row", () => {
+test("a file whose eviction is not confirmed is not read, keeps its row, and uses no allowance", () => {
   const f = fixture();
   driveFile(f, "mac-cached.enc", { verifiedDaysAgo: 60 });
   const before = loadLedger(f.ledgerPath).ledger["mac-cached.enc"];
   for (const evict of [undefined, () => false, () => { throw new Error("not uploaded"); }]) {
     const result = reverifyOffsiteOnly({ ...f, ownsName: owns, now: NOW, evict });
-    assert.equal(result.read, 1);
-    assert.equal(result.cacheReads, 1);
-    assert.deepEqual(result.mismatches, []);
+    assert.equal(result.read, 0);
+    assert.equal(result.notEvicted, 1);
   }
   assert.deepEqual(loadLedger(f.ledgerPath).ledger["mac-cached.enc"], before, "the file stays due");
+
+  // Two stuck files ahead of a good one do not starve it with maxFiles = 1.
+  const g = fixture();
+  driveFile(g, "mac-stuck-1.enc", { verifiedDaysAgo: 90 });
+  driveFile(g, "mac-stuck-2.enc", { verifiedDaysAgo: 80 });
+  driveFile(g, "mac-good.enc", { verifiedDaysAgo: 70 });
+  const result = reverifyOffsiteOnly({
+    ...g,
+    ownsName: owns,
+    now: NOW,
+    maxFiles: 1,
+    evict: (target) => path.basename(target) === "mac-good.enc",
+  });
+  assert.equal(result.read, 1);
+  assert.equal(result.notEvicted, 2);
+  assert.equal(loadLedger(g.ledgerPath).ledger["mac-good.enc"].verifiedAt, new Date(NOW).toISOString());
 });
 
 test("a transient Drive error is retried before a re-read counts as failed", () => {

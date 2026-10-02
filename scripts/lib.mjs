@@ -276,16 +276,24 @@ function holdsEncryptedFiles(dir) {
   }
 }
 
-/** Every place an encrypted file made with this passphrase may live. */
-function anyEncryptedBackups() {
-  const macDir = process.env.MAC_BACKUP_DIR ?? path.join(HOME, "Backups", "mac-data");
+/**
+ * Every place an encrypted file made with this passphrase may live. An
+ * unmounted Drive counts as "backups may exist": a fresh first run must be
+ * done with Drive signed in, so its folders can genuinely be seen empty.
+ */
+function anyEncryptedBackups(env = process.env) {
+  const macDir = env.MAC_BACKUP_DIR ?? path.join(HOME, "Backups", "mac-data");
+  const macRoot = env.MAC_BACKUP_OFFSITE_ROOT ?? OFFSITE_ROOT;
+  for (const root of new Set([OFFSITE_ROOT, macRoot])) {
+    if (!fs.existsSync(root)) return true;
+  }
   return [
     BACKUP_DIR,
     OFFSITE_DIR,
     path.join(macDir, "personal"),
     path.join(macDir, "work"),
-    path.join(OFFSITE_ROOT, "Automation", "Backups", "mac-data"),
-    path.join(OFFSITE_ROOT, "Work", "OptimuMedicine", "Backups", "mac-work-data"),
+    env.MAC_BACKUP_PERSONAL_OFFSITE ?? path.join(macRoot, "Automation", "Backups", "mac-data"),
+    env.MAC_BACKUP_WORK_OFFSITE ?? path.join(macRoot, "Work", "OptimuMedicine", "Backups", "mac-work-data"),
   ].some(holdsEncryptedFiles);
 }
 
@@ -303,7 +311,7 @@ function anyEncryptedBackups() {
 export function passphrase({
   env = process.env,
   exec = execFileSync,
-  backupsExist = anyEncryptedBackups,
+  backupsExist = () => anyEncryptedBackups(env),
 } = {}) {
   const fromEnv = env.BACKUP_PASSPHRASE?.trim();
   if (fromEnv) return fromEnv;
@@ -1143,7 +1151,11 @@ export function selectRetention(entries, { daily = KEEP_DAILY, weekly = KEEP_WEE
  *   - at least one newer file is kept in the same group, and EVERY newer kept
  *     file is proven: a ledger row from a genuine read whose size and mtime
  *     still match the file on Drive now (so a copy that changed after its
- *     read proves nothing), AND isUploaded(name) is true.
+ *     read proves nothing), AND isUploaded(name) is true;
+ *   - and the NEWEST kept file of the group is read from Drive again tonight
+ *     and its SHA-256 equals the ledger row (a same-size rewrite with its
+ *     mtime put back cannot pass). Re-hashing every newer copy every night
+ *     would read gigabytes; the 30-day re-read cycle covers the others.
  * Deleting through the mount moves the file to Drive's trash (30 days).
  * The deleted file's ledger row is removed in the same step.
  *
@@ -1157,6 +1169,7 @@ export function pruneOffsite({
   groups,
   isUploaded,
   statFile = fs.statSync,
+  readFile = fs.readFileSync,
   remove = (file) => fs.rmSync(file, { force: true }),
 }) {
   const { ledger, corrupt } = loadLedger(ledgerPath);
@@ -1176,6 +1189,20 @@ export function pruneOffsite({
     }
     if (!isLedgerRowValid({ row, targetStat: stat, sourceStat: stat, maxAgeMs: Infinity })) return "newer_changed_since_read";
     return uploaded(name) ? null : "newer_not_uploaded";
+  };
+
+  const digestCache = new Map();
+  const digestMatches = (name) => {
+    if (!digestCache.has(name)) {
+      let ok = false;
+      try {
+        ok = fileDigest(path.join(offsiteDir, name), readFile) === ledger[name]?.sha256;
+      } catch {
+        ok = false;
+      }
+      digestCache.set(name, ok);
+    }
+    return digestCache.get(name);
   };
 
   const uploadCache = new Map();
@@ -1213,6 +1240,11 @@ export function pruneOffsite({
         held.push({ name: doomed.name, reason });
         continue;
       }
+      const newest = [...group.keep].sort(newestFirst)[0];
+      if (!digestMatches(newest.name)) {
+        held.push({ name: doomed.name, reason: "newest_digest_mismatch" });
+        continue;
+      }
       const target = path.join(offsiteDir, doomed.name);
       try {
         remove(target);
@@ -1234,10 +1266,10 @@ export function pruneOffsite({
  * never starved forever.
  *
  * `evict` drops the File Provider's cached copy first and must return true,
- * so the read genuinely comes from Google, not from the local cache. A read
- * that was not preceded by a confirmed eviction still checks the bytes (a
- * mismatch is still reported) but never refreshes the row: it is counted in
- * `cacheReads` and the file stays due.
+ * so the read genuinely comes from Google, not from the local cache. A file
+ * whose eviction is not confirmed is not read at all: it is counted in
+ * `notEvicted`, uses none of the night's file or byte allowance, and stays
+ * due (so a stuck file turns the 120-day alarm red rather than hiding).
  *
  * A match after a confirmed eviction refreshes the row's verifiedAt (it was a
  * genuine cloud read). A mismatch is reported and the row is left as it was.
@@ -1259,7 +1291,7 @@ export function reverifyOffsiteOnly({
   evict,
 }) {
   const { ledger, corrupt } = loadLedger(ledgerPath);
-  const result = { read: 0, bytes: 0, cacheReads: 0, mismatches: [], failures: [], missing: [], due: 0, oldestDays: 0 };
+  const result = { read: 0, bytes: 0, notEvicted: 0, mismatches: [], failures: [], missing: [], due: 0, oldestDays: 0 };
   if (corrupt) {
     result.failures.push({ name: "*", code: "LEDGER_UNREADABLE" });
     return result;
@@ -1291,6 +1323,10 @@ export function reverifyOffsiteOnly({
     } catch {
       evicted = false;
     }
+    if (!evicted) {
+      result.notEvicted += 1;
+      continue;
+    }
     let lastError;
     for (let attempt = 1; attempt <= tries; attempt += 1) {
       try {
@@ -1300,8 +1336,6 @@ export function reverifyOffsiteOnly({
         result.bytes += size;
         if (size !== row.size || digest !== row.sha256) {
           result.mismatches.push(row.name);
-        } else if (!evicted) {
-          result.cacheReads += 1;
         } else {
           const targetStat = statFile(target);
           saveLedgerAtomic(ledgerPath, {

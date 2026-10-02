@@ -204,3 +204,29 @@ test("pruneOffsite refuses a group that mixes two sets, even if every copy is pr
   assert.ok(result.held.every((item) => item.reason === "mixed_group"));
   assert.equal(fs.readdirSync(f.offsiteDir).length, 3);
 });
+
+test("pruneOffsite re-hashes the newest kept copy: a same-size rewrite with its mtime put back is caught", () => {
+  const f = pruneFixture();
+  const entries = nightly(3);
+  put(f, entries.map((entry) => entry.name));
+  const newest = path.join(f.offsiteDir, entries[2].name);
+  const before = fs.statSync(newest);
+  const original = fs.readFileSync(newest);
+  fs.writeFileSync(newest, Buffer.alloc(original.length, 0x7a));
+  fs.utimesSync(newest, before.atime, before.mtime);
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
+  assert.deepEqual(result.deleted, []);
+  assert.ok(result.held.every((item) => ["newest_digest_mismatch", "newer_changed_since_read"].includes(item.reason)));
+});
+
+test("pruneOffsite refuses when the newest copy's well-formed digest is wrong", () => {
+  const f = pruneFixture();
+  const entries = nightly(3);
+  put(f, entries.map((entry) => entry.name));
+  const newest = entries[2].name;
+  const rows = loadLedger(f.ledgerPath).ledger;
+  saveLedgerAtomic(f.ledgerPath, { [newest]: makeLedgerRow({ ...rows[newest], sha256: "0".repeat(64) }) });
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
+  assert.deepEqual(result.deleted, []);
+  assert.ok(result.held.every((item) => item.reason === "newest_digest_mismatch"));
+});
