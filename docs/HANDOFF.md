@@ -2,6 +2,8 @@
 
 ## Current state
 
+**Next work (planned 2026-10-02, not started):** a second nightly job in this project that backs up the Mac's local-only data to Google Drive, with work data going only to Work/OptimuMedicine. Plan, critique findings and Build log: [PLAN-mac-data-backup.md](PLAN-mac-data-backup.md). The church job below is unchanged until that plan's sections run.
+
 `com.anthony.church-data-backup` runs every night at 3:30 AM. It creates encrypted local backups, promotes Sundays to weekly copies, and synchronizes every retained `.enc` file to the configured Google Drive folder.
 
 Section 11 changed the offsite leg from best-effort per-file copies to a complete verified sync. If Drive is unmounted, the job retries three times, records a failed heartbeat, exits non-zero so Watchman alerts Anthony, preserves the new local encrypted files, and pauses local rotation. The next successful run catches up all retained encrypted files before rotation resumes.

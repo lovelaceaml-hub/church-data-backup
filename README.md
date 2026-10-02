@@ -11,6 +11,7 @@ Google Drive, with decryption and restore-readability actually tested.
 | **One safety step still needing you** | [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) |
 | **Proof the backup files are readable** | [docs/RESTORE-REHEARSAL.md](docs/RESTORE-REHEARSAL.md) |
 | **How it was built and why** | [docs/CREATION-GUIDE.md](docs/CREATION-GUIDE.md) |
+| **Active plan: Mac data backup** | [docs/PLAN-mac-data-backup.md](docs/PLAN-mac-data-backup.md), planned 2026-10-02, not started |
 | **Current handoff** | [docs/HANDOFF.md](docs/HANDOFF.md) |
 | Runs by itself | Every night at 3:30 AM — nothing to open |
 | Backups live in | `/Users/anthony/Backups/church-data/` · [Google Drive copy](</Users/anthony/Library/CloudStorage/GoogleDrive-lovelace.aml@gmail.com/My Drive/Backups/church-data>) |
