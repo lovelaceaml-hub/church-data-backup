@@ -263,7 +263,11 @@ function bsdFlags(abs) {
  * with those codes, every file included, is an ordinary unreadable failure.
  */
 export function isCloudPlaceholder(abs, error, { flagsOf = bsdFlags } = {}) {
-  if (!PLACEHOLDER_CODES.has(error?.code)) return false;
+  // Under launchd the same EDEADLK arrives as libuv's unnamed "Unknown system
+  // error -11" (measured 2026-10-02 with a launchd probe; lib.mjs notes the
+  // same form on the Drive mount).
+  const code = String(error?.code ?? "");
+  if (!PLACEHOLDER_CODES.has(code) && code !== "Unknown system error -11") return false;
   const flags = flagsOf(abs);
   return flags !== null && (flags & UF_COMPRESSED) === UF_COMPRESSED;
 }

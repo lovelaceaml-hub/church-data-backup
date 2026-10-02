@@ -295,3 +295,10 @@ test("a glob is never expanded through a symlinked folder", () => {
   assert.deepEqual(walk.files, []);
   assert.deepEqual(walk.unreadable.map((item) => item.code), ["SOURCE_THROUGH_SYMLINK"]);
 });
+
+test("the launchd form of the deadlock error also counts as a placeholder when the folder is dataless", async () => {
+  const { isCloudPlaceholder } = await import("../scripts/mac-walk.mjs");
+  const raw = Object.assign(new Error("x"), { code: "Unknown system error -11" });
+  assert.equal(isCloudPlaceholder("/a", raw, { flagsOf: () => 0x20 }), true);
+  assert.equal(isCloudPlaceholder("/a", raw, { flagsOf: () => 0 }), false);
+});
