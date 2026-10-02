@@ -103,7 +103,10 @@ test("receipt creation fails closed when the source run or offsite verification 
   }
 });
 
-test("receipt creation refuses to digest a non-encrypted file", () => {
+// Since 2026-10-02 the backups are plain .json and .sqlite files (Anthony's
+// decision), so the receipt digests those; anything that is not a backup file
+// is still refused.
+test("receipt creation refuses to digest a file that is not a backup", () => {
   const f = fixture();
   assert.throws(
     () => createReceipt({
@@ -112,7 +115,7 @@ test("receipt creation refuses to digest a non-encrypted file", () => {
       snapshot: { tables: 489, rows: 9015, skipped: 82 },
       sourceBackup: { source: "supabase-preaching" },
       allSourcesComplete: true,
-      encryptedPath: path.join(f.root, "plaintext.json"),
+      encryptedPath: path.join(f.root, "notes.txt"),
       offsite: { ok: true, total: 110 },
       now: new Date("2026-08-27T18:00:05.000Z"),
     }),

@@ -4,12 +4,12 @@
  * this project — it is the one operation that can destroy live data.
  *
  * REHEARSAL (safe, this is what you want almost always):
- *   node scripts/restore.mjs <file.json.enc> --rehearse
+ *   node scripts/restore.mjs <file.json> --rehearse   (or an older .json.enc)
  *     Writes every collection back under a "rehearsal_<date>_" prefix in the
  *     same project. Cannot touch live collections. Prints counts to compare.
  *     Clean up afterwards with --clean-rehearsal.
  *
- *   node scripts/restore.mjs <file.sqlite.enc> --rehearse
+ *   node scripts/restore.mjs <file.sqlite> --rehearse (or an older .sqlite.enc)
  *     Decrypts to a standalone file in the backup directory. Never touches
  *     the live database. Open it yourself with `sqlite3 <path>`.
  *
@@ -26,7 +26,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BACKUP_DIR, decryptFrom, passphrase, rehearsalColumnNames, rehearsalTableName } from "./lib.mjs";
+import { BACKUP_DIR, readBackupFile, rehearsalColumnNames, rehearsalTableName } from "./lib.mjs";
 import { accessToken } from "./firestore.mjs";
 import { connect, hostStyle } from "./supabase.mjs";
 import { inspectSqliteBuffer } from "./sqlite.mjs";
@@ -45,7 +45,7 @@ function die(msg) {
   process.exit(2);
 }
 
-if (!file) die("Usage: node scripts/restore.mjs <file.json.enc> --rehearse");
+if (!file) die("Usage: node scripts/restore.mjs <file.json> --rehearse");
 if (!fs.existsSync(file)) die(`No such file: ${file}`);
 if (!rehearse && !overwrite && !clean) {
   die(
@@ -68,7 +68,8 @@ if (overwrite && onlyTables.length) {
 
 // A .sqlite.enc file is not JSON — it is the database file itself, decrypted
 // and inspected inside restoreSqlite() below instead.
-const snapshot = file.endsWith(".sqlite.enc") ? null : JSON.parse(decryptFrom(file, passphrase()).toString("utf8"));
+const isSqlite = /\.sqlite(\.enc)?$/.test(file);
+const snapshot = isSqlite ? null : JSON.parse(readBackupFile(file).toString("utf8"));
 const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
 const PREFIX = `rehearsal_${stamp}_`;
 
@@ -266,7 +267,7 @@ const SQLITE_TARGETS = {
  * known (SQLITE_TARGETS), so matching from the back is unambiguous.
  */
 function sourceFromFilename(file) {
-  const base = path.basename(file).replace(/\.sqlite\.enc$/, "");
+  const base = path.basename(file).replace(/\.sqlite(\.enc)?$/, "");
   return Object.keys(SQLITE_TARGETS).find((key) => base.endsWith(`-${key}`)) ?? null;
 }
 
@@ -285,7 +286,7 @@ async function restoreSqlite(file) {
   const target = SQLITE_TARGETS[source];
   if (!target) die(`Unknown SQLite source "${source}" — add it to SQLITE_TARGETS in this script first.`);
 
-  const buffer = decryptFrom(file, passphrase());
+  const buffer = readBackupFile(file);
   const { integrityOk, tables } = inspectSqliteBuffer(buffer);
   const rows = Object.values(tables).reduce((a, b) => a + b, 0);
   console.log(`${path.basename(file)}: ${Object.keys(tables).length} tables, ${rows} rows, integrity_check: ${integrityOk ? "ok" : "FAILED"}`);
@@ -343,7 +344,7 @@ async function restoreSqlite(file) {
   return finalCheck.integrityOk;
 }
 
-const ok = file.endsWith(".sqlite.enc")
+const ok = isSqlite
   ? await restoreSqlite(file)
   : snapshot.kind === "firestore"
     ? await restoreFirestore()

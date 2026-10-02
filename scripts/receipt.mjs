@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 
-import { keychain } from "./lib.mjs";
+import { isChurchBackupName, keychain } from "./lib.mjs";
 
 export const RECEIPT_FORMAT = "lv-zion-backup-receipt";
 // Kept at 1 deliberately. The completion review predicted that the receipt
@@ -172,7 +173,7 @@ export function createReceipt({
     !isCompleteVerifiedRun({ sourceBackup, allSourcesComplete, offsite }) ||
     !isRecord(snapshot) ||
     typeof encryptedPath !== "string" ||
-    !encryptedPath.endsWith(".enc") ||
+    !isChurchBackupName(path.basename(encryptedPath)) ||
     !(now instanceof Date) ||
     !Number.isFinite(now.getTime())
   ) {
@@ -194,7 +195,7 @@ export function createReceipt({
 
   const stat = fs.statSync(encryptedPath);
   if (!stat.isFile() || stat.size <= 0) {
-    throw new Error("Backup receipt cannot be created without an encrypted file.");
+    throw new Error("Backup receipt cannot be created without a backup file.");
   }
   const sha256 = createHash("sha256").update(fs.readFileSync(encryptedPath)).digest("hex");
 

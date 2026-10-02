@@ -9,7 +9,6 @@ import zlib from "node:zlib";
 // Must come before any scripts/ import; see test/_isolate.mjs for why.
 import { TEST_ROOT } from "./_isolate.mjs";
 
-import { decryptFrom } from "../scripts/lib.mjs";
 import { checkSnapshot, gitFingerprint, inspectGitSet, snapshotStamp, writeGitSnapshot } from "../scripts/mac-snapshot.mjs";
 
 const PASS = "test-passphrase-not-a-secret";
@@ -84,7 +83,7 @@ test("key-shaped text in an untracked file is held back, and in a patch it stops
   write(f.repo, "scratch/token-note.txt", `oops ${fakeKey}\n`);
   const outDir = scratch("git-secret-out");
   const held = await writeGitSnapshot(setFor(), { home: f.home, outDir, stamp: snapshotStamp(), pass: PASS });
-  const doc = JSON.parse(zlib.gunzipSync(decryptFrom(held.file, PASS)).toString("utf8"));
+  const doc = JSON.parse(zlib.gunzipSync(fs.readFileSync(held.file)).toString("utf8"));
   const main = doc.repos[0].worktrees.find((wt) => !wt.detached);
   assert.ok(!main.untracked.some((file) => file.rel === "scratch/token-note.txt"));
   assert.equal(main.untrackedHeldBack, 1);
@@ -153,7 +152,7 @@ test("local tags and the stash are captured, and a secret file name in an unpush
   write(f.repo, "README.md", "app\nstashed edit\n");
   git(f.repo, "stash", "push", "-q", "-m", "wip");
   const result = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-refs-out"), stamp: snapshotStamp(), pass: PASS });
-  const doc = JSON.parse(zlib.gunzipSync(decryptFrom(result.file, PASS)).toString("utf8"));
+  const doc = JSON.parse(zlib.gunzipSync(fs.readFileSync(result.file)).toString("utf8"));
   const bundleFile = path.join(scratch("git-refs-bundle"), "refs.bundle");
   fs.writeFileSync(bundleFile, Buffer.from(doc.repos[0].bundleBase64, "base64"));
   const heads = execFileSync("git", ["bundle", "list-heads", bundleFile], { encoding: "utf8" });
@@ -189,8 +188,8 @@ test("an anchor plus a later incremental restore everything from the backup alon
   assert.equal(gitListing(f.repo), before, ".git is untouched by the capture");
   assert.equal(anchorResult.ok, true, anchorResult.problems.join(", "));
   assert.equal(anchorResult.manifest.anchor, true);
-  assert.equal((await checkSnapshot(anchorResult.file, anchorResult.manifestFile, PASS)).ok, true);
-  const anchorDoc = JSON.parse(zlib.gunzipSync(decryptFrom(anchorResult.file, PASS)).toString("utf8"));
+  assert.equal((await checkSnapshot(anchorResult.file, anchorResult.manifestFile)).ok, true);
+  const anchorDoc = JSON.parse(zlib.gunzipSync(fs.readFileSync(anchorResult.file)).toString("utf8"));
   assert.equal(anchorDoc.repos[0].remotes.origin, f.remote, "the remote URL is recorded too");
 
   // New work after the anchor, then GitHub loses its history (force-push, deleted tag).
@@ -209,8 +208,8 @@ test("an anchor plus a later incremental restore everything from the backup alon
   const anchor = { name: path.basename(anchorResult.file), tips: anchorResult.manifest.tips };
   const incResult = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-inc-out"), stamp: snapshotStamp(new Date(Date.now() + 2000)), pass: PASS, anchor });
   assert.equal(incResult.manifest.anchor, false);
-  assert.equal((await checkSnapshot(incResult.file, incResult.manifestFile, PASS)).ok, true);
-  const incDoc = JSON.parse(zlib.gunzipSync(decryptFrom(incResult.file, PASS)).toString("utf8"));
+  assert.equal((await checkSnapshot(incResult.file, incResult.manifestFile)).ok, true);
+  const incDoc = JSON.parse(zlib.gunzipSync(fs.readFileSync(incResult.file)).toString("utf8"));
   assert.ok(incDoc.repos[0].bundleBase64.length < anchorDoc.repos[0].bundleBase64.length / 4, "the incremental is small");
 
   const restore = restoreFromBundles("git-restore", [anchorDoc.repos[0].bundleBase64, incDoc.repos[0].bundleBase64]);

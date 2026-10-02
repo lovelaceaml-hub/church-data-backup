@@ -13,11 +13,10 @@ import { TEST_ROOT } from "./_isolate.mjs";
 // disturbed by other test files running at the same time.
 process.env.TMPDIR = fs.mkdtempSync(path.join(TEST_ROOT, "tmpdir-"));
 
-import { decryptFrom } from "../scripts/lib.mjs";
 import { walkSet } from "../scripts/mac-walk.mjs";
 import {
   checkSnapshot,
-  decryptManifest,
+  readManifest,
   manifestNameFor,
   parseSnapshotName,
   shouldWrite,
@@ -50,8 +49,8 @@ const setOf = (fields) => ({
   ...fields,
 });
 
-function extract(encFile, gz, into) {
-  const plain = decryptFrom(encFile, PASS);
+function extract(file, gz, into) {
+  const plain = fs.readFileSync(file);
   const tar = path.join(path.dirname(into), `${path.basename(into)}.tar`);
   fs.writeFileSync(tar, gz ? zlib.gunzipSync(plain) : plain);
   fs.mkdirSync(into, { recursive: true });
@@ -80,20 +79,20 @@ function tree(root) {
 }
 
 test("snapshot names carry the second, parse back, and never collide with church names", () => {
-  const stamp = snapshotStamp(new Date(Date.UTC(2026, 9, 2, 11, 30, 45)));
-  assert.equal(stamp, "20261002T113045Z");
+  const stamp = snapshotStamp(new Date(Date.UTC(2026, 9, 2, 11, 30, 45, 123)));
+  assert.equal(stamp, "20261002T113045123Z");
   const name = snapshotName({ stamp, set: "ai-chat-history", partition: "2026-09", ext: "tar.gz" });
-  assert.equal(name, "mac-20261002T113045Z-ai-chat-history.m2026-09.tar.gz.enc");
+  assert.equal(name, "mac-20261002T113045123Z-ai-chat-history.m2026-09.tar.gz");
   assert.deepEqual({ ...parseSnapshotName(name), date: undefined }, { stamp, date: undefined, set: "ai-chat-history", partition: "2026-09", ext: "tar.gz", data: true });
-  assert.equal(manifestNameFor(name), "mac-20261002T113045Z-ai-chat-history.m2026-09.manifest.json.enc");
+  assert.equal(manifestNameFor(name), "mac-20261002T113045123Z-ai-chat-history.m2026-09.manifest.json");
   assert.equal(snapshotGroupKey(name), "ai-chat-history.m2026-09");
   assert.equal(snapshotGroupKey(manifestNameFor(name)), "ai-chat-history.m2026-09");
-  for (const stranger of ["daily-2026-10-02-lv-zion-duties.json.enc", "weekly-2026-W39-personal-plaud.sqlite.enc", "mac-notes.txt", "mirror-x.enc"]) {
+  for (const stranger of ["daily-2026-10-02-lv-zion-duties.json", "daily-2026-10-02-lv-zion-duties.json.enc", "weekly-2026-W39-personal-plaud.sqlite", "mac-notes.txt", "mac-20261002T113045123Z-x.tar.gz.enc"]) {
     assert.equal(parseSnapshotName(stranger), null, stranger);
   }
 });
 
-test("a tar snapshot round-trips byte for byte through decrypt and bsdtar, with awkward names", async () => {
+test("a tar snapshot round-trips byte for byte through bsdtar, with awkward names", async () => {
   const home = scratch("tar-home");
   const long = `${"deep-folder-name/".repeat(9)}${"f".repeat(40)}.txt`;
   assert.ok(long.length >= 190);
@@ -114,9 +113,9 @@ test("a tar snapshot round-trips byte for byte through decrypt and bsdtar, with 
   const result = await writeTarSnapshot(set, walk, { home, outDir, stamp, pass: PASS });
   assert.equal(result.ok, true);
   assert.deepEqual(fs.readdirSync(outDir).sort(), [path.basename(result.file), path.basename(result.manifestFile)].sort());
-  for (const name of fs.readdirSync(outDir)) assert.match(name, /\.enc$/);
+  for (const name of fs.readdirSync(outDir)) assert.ok(parseSnapshotName(name), name);
 
-  const check = await checkSnapshot(result.file, result.manifestFile, PASS);
+  const check = await checkSnapshot(result.file, result.manifestFile);
   assert.equal(check.ok, true, check.reason);
 
   const restored = scratch("tar-restored");
@@ -126,45 +125,29 @@ test("a tar snapshot round-trips byte for byte through decrypt and bsdtar, with 
   await assert.rejects(writeTarSnapshot(set, walk, { home, outDir, stamp, pass: PASS }), (error) => error.code === "SNAPSHOT_EXISTS");
 });
 
-test("an uncompressed tar snapshot checks out too, and a tampered one fails the check", async () => {
+test("an uncompressed tar snapshot checks out too, and a damaged one fails the check", async () => {
   const home = scratch("tar-plain");
   write(home, "src/a.txt", "a");
   const set = setOf({ compress: false });
   const outDir = scratch("tar-plain-out");
   const result = await writeTarSnapshot(set, walkSet(set, { home }), { home, outDir, stamp: snapshotStamp(), pass: PASS });
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, true);
+  assert.equal((await checkSnapshot(result.file, result.manifestFile)).ok, true);
 
   const bytes = fs.readFileSync(result.file);
-  bytes[bytes.length - 40] ^= 0xff;
+  bytes[600] ^= 0xff;
   fs.writeFileSync(result.file, bytes);
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, false);
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, "wrong")).ok, false);
+  assert.equal((await checkSnapshot(result.file, result.manifestFile)).ok, false);
 });
 
-test("no plaintext file appears anywhere in the test root while a tar snapshot is written", async () => {
+test("only finished snapshot files are left in the output folder, never a partial one", async () => {
   const home = scratch("poll-home");
-  const marker = "PLAINTEXT-MARKER-TAR";
-  for (let i = 0; i < 40; i += 1) write(home, `src/f${i}.txt`, `${marker}\n${"y".repeat(200_000)}`);
+  for (let i = 0; i < 40; i += 1) write(home, `src/f${i}.txt`, "y".repeat(200_000));
   const set = setOf({ compress: false });
   const walk = walkSet(set, { home });
   const outDir = scratch("poll-out");
-  let seenPlain = false;
-  const poll = setInterval(() => {
-    for (const name of fs.readdirSync(outDir)) {
-      try {
-        if (fs.readFileSync(path.join(outDir, name)).includes(marker)) seenPlain = true;
-      } catch {
-        // renamed mid-poll
-      }
-    }
-  }, 2);
-  try {
-    await writeTarSnapshot(set, walk, { home, outDir, stamp: snapshotStamp(), pass: PASS });
-  } finally {
-    clearInterval(poll);
-  }
-  assert.equal(seenPlain, false);
-  for (const name of fs.readdirSync(outDir)) assert.match(name, /\.enc$/);
+  await writeTarSnapshot(set, walk, { home, outDir, stamp: snapshotStamp() });
+  for (const name of fs.readdirSync(outDir)) assert.ok(parseSnapshotName(name), name);
+  assert.equal(fs.readdirSync(outDir).length, 2);
 });
 
 test("a file that grows and one that shrinks mid-read are re-read, counted, and restored at their final state", async () => {
@@ -253,22 +236,22 @@ test("a database inside a tar set is snapshotted, not copied raw, and its temp c
   const restored = scratch("db-in-tar-restored");
   extract(result.file, true, restored);
   assert.equal(execFileSync("/usr/bin/sqlite3", [path.join(restored, "src/app.db"), "SELECT count(*) FROM t;"], { encoding: "utf8" }).trim(), "3");
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, true);
+  assert.equal((await checkSnapshot(result.file, result.manifestFile)).ok, true);
 });
 
-test("the manifest records entries, counts and the plaintext hash", async () => {
+test("the manifest records entries, counts and the content hash", async () => {
   const home = scratch("manifest-home");
   write(home, "src/a.txt", "a");
   write(home, "src/b.txt", "bb");
   const set = setOf({});
   const walk = walkSet(set, { home });
   const result = await writeTarSnapshot(set, walk, { home, outDir: scratch("manifest-out"), stamp: snapshotStamp(), pass: PASS });
-  const manifest = await decryptManifest(result.manifestFile, PASS);
+  const manifest = await readManifest(result.manifestFile);
   assert.equal(manifest.kind, "mac-tar");
   assert.equal(manifest.set, "demo-set");
   assert.deepEqual(manifest.entries.map((entry) => [entry[0], entry[1]]), [["src/a.txt", 1], ["src/b.txt", 2]]);
   assert.equal(manifest.tarEntries, 2);
-  assert.match(manifest.plaintextSha256, /^[0-9a-f]{64}$/);
+  assert.match(manifest.contentSha256, /^[0-9a-f]{64}$/);
 });
 
 test("an unchanged fingerprint writes nothing; touching one file makes the set due again", () => {
@@ -331,12 +314,12 @@ test("a file name with a newline still checks out (entries are counted from the 
   write(home, "src/plain.txt", "plain");
   const set = setOf({});
   const result = await writeTarSnapshot(set, walkSet(set, { home }), { home, outDir: scratch("newline-out"), stamp: snapshotStamp(), pass: PASS });
-  const check = await checkSnapshot(result.file, result.manifestFile, PASS);
+  const check = await checkSnapshot(result.file, result.manifestFile);
   assert.equal(check.ok, true, check.reason);
 });
 
 test("checkSnapshot opens every database embedded in a tar and compares it with the manifest", async () => {
-  const { encryptTo } = await import("../scripts/lib.mjs");
+  const { writePlainTo } = await import("../scripts/lib.mjs");
   const home = scratch("embedded-home");
   execFileSync("/usr/bin/sqlite3", [path.join(home, "app.db"), "CREATE TABLE t(a); INSERT INTO t VALUES (1),(2);"]);
   fs.mkdirSync(path.join(home, "src"));
@@ -344,11 +327,11 @@ test("checkSnapshot opens every database embedded in a tar and compares it with 
   const set = setOf({});
   const outDir = scratch("embedded-out");
   const result = await writeTarSnapshot(set, walkSet(set, { home }), { home, outDir, stamp: snapshotStamp(), pass: PASS });
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, true);
+  assert.equal((await checkSnapshot(result.file, result.manifestFile)).ok, true);
   const forged = { ...result.manifest, sqlite: [{ ...result.manifest.sqlite[0], tables: { t: 99 } }] };
   fs.rmSync(result.manifestFile);
-  encryptTo(result.manifestFile, Buffer.from(JSON.stringify(forged)), PASS);
-  const check = await checkSnapshot(result.file, result.manifestFile, PASS);
+  writePlainTo(result.manifestFile, Buffer.from(JSON.stringify(forged)));
+  const check = await checkSnapshot(result.file, result.manifestFile);
   assert.equal(check.ok, false);
   assert.match(check.reason, /row counts/);
 });

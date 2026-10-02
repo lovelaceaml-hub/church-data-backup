@@ -110,7 +110,7 @@ test("seeding spreads over nights within the budget, nightly sets run every time
   assert.doesNotMatch(fourth.beat.detail, /seeding/, "seeding is finished by now");
   void third;
   const personal = listAll(f.env.MAC_BACKUP_PERSONAL_OFFSITE);
-  assert.equal(personal.filter((name) => name.startsWith("mirror-media-")).length, 6, "every picture reached Drive");
+  assert.equal(personal.filter((name) => name.startsWith("media/media/")).length, 6, "every picture reached Drive as an ordinary file");
 });
 
 test("work files land only under Work/OptimuMedicine, personal only under Automation/Backups, and church folders stay empty", () => {
@@ -120,7 +120,6 @@ test("work files land only under Work/OptimuMedicine, personal only under Automa
   const all = listAll(f.drive);
   assert.ok(all.length > 0);
   for (const file of all) {
-    assert.match(file, /\.enc$/, `${file} is encrypted`);
     const parsed = file.split("/");
     if (file.includes("work-db")) assert.equal(parsed.slice(0, 4).join("/"), "Work/OptimuMedicine/Backups/mac-work-data");
     else assert.equal(parsed.slice(0, 3).join("/"), "Automation/Backups/mac-data");
@@ -137,17 +136,17 @@ test("a local copy goes only once Drive has it verified and uploaded, and the ne
   run(f);
   write(f.home, "notes/c.txt", "a new note\n");
   run(f, { nowMs: BASE + DAY });
-  const keptWhileNotUploaded = fs.readdirSync(local).filter((name) => name.endsWith(".enc"));
-  assert.ok(keptWhileNotUploaded.some((name) => name.startsWith("mirror-media-")), "not uploaded: local copies stay");
-  assert.equal(keptWhileNotUploaded.filter((name) => /-notes\.tar\.gz\.enc$/.test(name)).length, 2);
+  const keptWhileNotUploaded = fs.readdirSync(local).filter((name) => name.startsWith("mac-"));
+  assert.equal(keptWhileNotUploaded.filter((name) => /-notes\.tar\.gz$/.test(name)).length, 2, "not uploaded: local copies stay");
+  assert.ok(keptWhileNotUploaded.some((name) => /-archive\.tar$/.test(name)));
 
   // Night 3: everything is uploaded.
   fs.writeFileSync(f.uploads, JSON.stringify({ notUploaded: [] }));
   run(f, { nowMs: BASE + 2 * DAY });
-  const remaining = fs.readdirSync(local).filter((name) => name.endsWith(".enc"));
-  const notes = remaining.filter((name) => name.includes("-notes.") && !name.includes("manifest"));
+  const remaining = fs.readdirSync(local).filter((name) => name.startsWith("mac-"));
+  const notes = remaining.filter((name) => /-notes\.tar\.gz$/.test(name));
   assert.equal(notes.length, 1, "only the newest nightly snapshot stays local");
-  assert.ok(!remaining.some((name) => name.startsWith("mirror-media-")), "uploaded mirror objects left the Mac");
+  assert.ok(!remaining.some((name) => /-archive\.tar$/.test(name)), "an uploaded weekly snapshot left the Mac");
 });
 
 test("a file still not uploaded 48 hours after its copy turns the heartbeat red", () => {
@@ -180,7 +179,7 @@ test("the heartbeat names no path and no file", () => {
   write(f.home, "notes/Patient Example Letter.txt", "synthetic\n");
   const result = run(f);
   assert.doesNotMatch(result.beat.detail, /\//);
-  assert.doesNotMatch(result.beat.detail, /Patient|\.txt|\.enc/);
+  assert.doesNotMatch(result.beat.detail, /Patient|\.txt|\.tar/);
   const receipts = fs.readdirSync(path.join(f.env.MAC_BACKUP_DIR, "receipts"));
   const receipt = fs.readFileSync(path.join(f.env.MAC_BACKUP_DIR, "receipts", receipts[0]), "utf8");
   assert.doesNotMatch(receipt, /Patient|\/Users\/|home\//);
@@ -246,9 +245,9 @@ test("two runs on the same day with an equal-size changed file both reach Drive 
   write(f.home, "notes/a.txt", "NOTE A\n");
   const later = new Date(BASE - 4 * DAY);
   fs.utimesSync(path.join(f.home, "notes/a.txt"), later, later);
-  const firstNames = listAll(f.env.MAC_BACKUP_PERSONAL_OFFSITE).filter((name) => /-notes\.tar\.gz\.enc$/.test(name));
+  const firstNames = listAll(f.env.MAC_BACKUP_PERSONAL_OFFSITE).filter((name) => /-notes\.tar\.gz$/.test(name));
   run(f, { nowMs: BASE + 60 * 60 * 1000, args: ["--only", "notes"] });
-  const data = listAll(f.env.MAC_BACKUP_PERSONAL_OFFSITE).filter((name) => /-notes\.tar\.gz\.enc$/.test(name));
+  const data = listAll(f.env.MAC_BACKUP_PERSONAL_OFFSITE).filter((name) => /-notes\.tar\.gz$/.test(name));
   assert.equal(firstNames.length, 1);
   // Never the same name twice; the later run's copy is on Drive. (Two copies of
   // one day count as one day, so the earlier one is legitimately pruned.)

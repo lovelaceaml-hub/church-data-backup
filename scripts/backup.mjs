@@ -24,17 +24,16 @@ import {
   KEEP_DAILY,
   KEEP_WEEKLY,
   canRotateBackups,
-  encryptTo,
   ensureBackupDir,
   errorTypeName,
   heartbeat,
   isoWeek,
   keychain,
-  passphrase,
   promoteWeeklyCopies,
   rotate,
   runNodeChild,
   runUnderLock,
+  writePlainTo,
 } from "./lib.mjs";
 import { accessToken, dumpFirestore } from "./firestore.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
@@ -162,7 +161,7 @@ runUnderBackupLock();
 
 // ------------------------------------------------------------------- Firestore
 
-async function backupFirestore(pass, date) {
+async function backupFirestore(date) {
   let token;
   try {
     token = await accessToken();
@@ -189,8 +188,8 @@ async function backupFirestore(pass, date) {
         JSON.stringify({ kind: "firestore", version: 1, project, app, takenAt: new Date().toISOString(), ...snapshot }),
         "utf8"
       );
-      const file = path.join(BACKUP_DIR, `daily-${date}-${project}.json.enc`);
-      encryptTo(file, payload, pass);
+      const file = path.join(BACKUP_DIR, `daily-${date}-${project}.json`);
+      writePlainTo(file, payload);
       record(project, "ok", `${summary} → ${path.basename(file)}`);
     } catch (e) {
       record(project, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
@@ -200,7 +199,7 @@ async function backupFirestore(pass, date) {
 
 // -------------------------------------------------------------------- Supabase
 
-async function backupSupabase(pass, date) {
+async function backupSupabase(date) {
   for (const { name, ref, app, keychainService } of SUPABASE_DBS) {
     const url = process.env[`DB_URL_${name.toUpperCase().replace(/-/g, "_")}`] || keychain(keychainService);
     if (!url) {
@@ -234,8 +233,8 @@ async function backupSupabase(pass, date) {
         JSON.stringify({ kind: "postgres", version: 1, name, ref, app, takenAt: new Date().toISOString(), ...snapshot }),
         "utf8"
       );
-      const file = path.join(BACKUP_DIR, `daily-${date}-${name}.json.enc`);
-      encryptTo(file, payload, pass);
+      const file = path.join(BACKUP_DIR, `daily-${date}-${name}.json`);
+      writePlainTo(file, payload);
       if (name === "supabase-preaching" && unreadable === 0) {
         preachingBackup = {
           source: name,
@@ -255,7 +254,7 @@ async function backupSupabase(pass, date) {
 
 // ---------------------------------------------------------------------- SQLite
 
-async function backupSqlite(pass, date) {
+async function backupSqlite(date) {
   for (const { name, app, path: dbPath } of SQLITE_DBS) {
     if (!fs.existsSync(dbPath)) {
       record(name, "fail", `database file not found at ${dbPath}`);
@@ -272,8 +271,8 @@ async function backupSqlite(pass, date) {
       // Saved even when the integrity check fails: a corrupt live database
       // may still be partially recoverable, and this is the only copy. The
       // record below still reports "fail" so the alarm fires either way.
-      const file = path.join(BACKUP_DIR, `daily-${date}-${name}.sqlite.enc`);
-      encryptTo(file, buffer, pass);
+      const file = path.join(BACKUP_DIR, `daily-${date}-${name}.sqlite`);
+      writePlainTo(file, buffer);
       record(name, integrityOk ? "ok" : "fail", `${summary} → ${path.basename(file)}`);
     } catch (e) {
       record(name, "fail", `${e.code ?? e.name}: ${String(e.message).slice(0, 120)}`);
@@ -289,12 +288,14 @@ const receiptRunId = newReceiptRunId();
 
 console.log(`Church data backup — ${now.toLocaleString()}${DRY_RUN ? "  [DRY RUN]" : ""}`);
 
-const pass = DRY_RUN ? "unused-in-dry-run" : passphrase();
+// Plain copies since 2026-10-02, at Anthony's request ("I don't need anything
+// to be locked. Not even the church back up"). The older .enc copies stay
+// readable with the Keychain key through verify and restore.
 if (!DRY_RUN) ensureBackupDir();
 
-await backupFirestore(pass, date);
-await backupSupabase(pass, date);
-await backupSqlite(pass, date);
+await backupFirestore(date);
+await backupSupabase(date);
+await backupSqlite(date);
 
 if (!DRY_RUN) {
   // Sunday's set is promoted to the weekly keep-list before rotation runs.
@@ -400,12 +401,12 @@ if (!DRY_RUN) {
     } else {
       let deleted = 0;
       for (const source of [...FIRESTORE_PROJECTS.map((f) => f.project), ...SUPABASE_DBS.map((d) => d.name)]) {
-        deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY).deleted;
-        deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY).deleted;
+        deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, [".json", ".json.enc"]).deleted;
+        deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, [".json", ".json.enc"]).deleted;
       }
       for (const source of SQLITE_DBS.map((d) => d.name)) {
-        deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, ".sqlite.enc").deleted;
-        deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, ".sqlite.enc").deleted;
+        deleted += rotate(BACKUP_DIR, "daily-", source, KEEP_DAILY, [".sqlite", ".sqlite.enc"]).deleted;
+        deleted += rotate(BACKUP_DIR, "weekly-", source, KEEP_WEEKLY, [".sqlite", ".sqlite.enc"]).deleted;
       }
       if (deleted) console.log(`\nRotated out ${deleted} expired backup file(s).`);
     }

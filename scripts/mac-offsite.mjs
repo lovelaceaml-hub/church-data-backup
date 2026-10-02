@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /**
  * Everything the Mac data job does on Google Drive, for one destination, in a
- * child process the parent can kill (Lane 0 finding 7): copy and verify, the
- * File Provider upload check, local cleanup, Drive cache eviction, pruning,
- * retiring superseded mirror objects, and re-reading Drive-only copies.
+ * child process the parent can kill (Lane 0 finding 7): copy and verify the
+ * staged snapshots, copy media for mirror sets, the File Provider upload
+ * check, local cleanup, Drive cache eviction, pruning, and re-reading
+ * Drive-only copies.
  *
- *   node scripts/mac-offsite.mjs --dest personal|work [--deep-verify]
+ *   node scripts/mac-offsite.mjs --dest personal|work [--budget-bytes N] [--deep-verify]
  *
- * The parent runs this under the shared backup lock (`lockf`) and a deadline.
- * It prints one `@@CHILD_RESULT <json>` line of counts; never a path.
+ * The parent runs this under the shared backup lock (`lockf`) and one
+ * deadline. It prints one `@@CHILD_RESULT <json>` line of counts; never a path.
  */
 import fs from "node:fs";
 import path from "node:path";
 
 import {
+
   isLedgerRowValid,
   loadLedger,
   pruneOffsite,
@@ -23,17 +25,22 @@ import {
   syncOffsite,
 } from "./lib.mjs";
 import { driveUploadState, evictFromDrive } from "./drive-state.mjs";
-import { DESTINATIONS, MAC_BACKUP_DIR, SETS, assertDestinationAllowed } from "./mac-sets.mjs";
+import { DESTINATIONS, MAC_BACKUP_DIR, MAC_HOME, SETS, TEST_MODE, assertDestinationAllowed, isEnabled } from "./mac-sets.mjs";
 import { manifestNameFor, parseSnapshotName, snapshotGroupKey } from "./mac-snapshot.mjs";
-import { loadMirrorState, parseMirrorName, supersededForRemoval } from "./mac-mirror.mjs";
+import { copyMirrorFile, mirrorSetOf, planMirror } from "./mac-mirror.mjs";
+import { probeWorkMarkers, walkSet } from "./mac-walk.mjs";
 import { UPLOAD_GRACE_MS, ownsDataName, pruneGroups } from "./mac-policy.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const args = process.argv.slice(2);
-const destName = args[args.indexOf("--dest") + 1];
+const valueOf = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+const destName = valueOf("--dest");
 const DEEP = args.includes("--deep-verify");
+const budgetBytes = Number(valueOf("--budget-bytes") ?? 4096 * 1024 * 1024);
 const env = process.env;
-const now = env.MAC_BACKUP_TEST_NOW ? Date.parse(env.MAC_BACKUP_TEST_NOW) : Date.now();
+// Test hooks are honoured only in a synthetic test home (Section 5 review).
+const testHook = (name) => (TEST_MODE ? env[name] : undefined);
+const now = testHook("MAC_BACKUP_TEST_NOW") ? Date.parse(testHook("MAC_BACKUP_TEST_NOW")) : Date.now();
 
 const report = {
   name: destName,
@@ -47,7 +54,10 @@ const report = {
   evicted: 0,
   pruned: 0,
   pruneHeld: 0,
-  retiredMirrorNames: [],
+  pruneSkipped: null,
+  mirror: [],
+  mirrorBytes: 0,
+  seedingBytes: 0,
   reread: 0,
   mismatches: 0,
   notEvicted: 0,
@@ -56,11 +66,18 @@ const report = {
   errorCodes: [],
 };
 
-const owns = (name) => Boolean(parseSnapshotName(name) || parseMirrorName(name));
+const dest = DESTINATIONS[destName];
+const sets = SETS.filter((set) => set.destination === destName);
+const mirrorNames = sets.filter((set) => set.kind === "mirror").map((set) => set.name);
+const ownedSnapshot = (name) => {
+  const parsed = parseSnapshotName(name);
+  return Boolean(parsed) && sets.some((set) => set.name === parsed.set);
+};
+const owns = (name) => ownedSnapshot(name) || Boolean(mirrorSetOf(name, mirrorNames));
 
 // ------------------------------------------------- File Provider, or the test stand-in
 
-const testUploads = env.MAC_BACKUP_TEST_UPLOAD_STATE;
+const testUploads = testHook("MAC_BACKUP_TEST_UPLOAD_STATE");
 function uploadStates(paths) {
   if (testUploads) {
     let spec = {};
@@ -94,33 +111,35 @@ function finish() {
   process.exit(0);
 }
 
-if (env.MAC_BACKUP_TEST_HANG_OFFSITE === "1") {
+if (testHook("MAC_BACKUP_TEST_HANG_OFFSITE") === "1") {
   // Test hook: a Drive read stuck forever. Only a kill from outside ends it.
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 }
 
-const dest = DESTINATIONS[destName];
 if (!dest) {
   report.errors += 1;
   report.errorCodes.push("args:UNKNOWN_DESTINATION");
   finish();
 }
-const sets = SETS.filter((set) => set.destination === destName);
 
-// 0. Plan D2, checked again immediately before anything is written to Drive.
+// 0. Plan D2, checked again immediately before anything is written to Drive,
+// and every staged file must belong to a set of THIS destination.
 await step("route", async () => {
   for (const set of sets) assertDestinationAllowed(set, dest.offsiteDir, dest.offsiteRoot);
+  fs.mkdirSync(dest.localDir, { recursive: true, mode: 0o700 });
+  const strays = fs.readdirSync(dest.localDir).filter((name) => parseSnapshotName(name) && !ownedSnapshot(name));
+  if (strays.length) throw Object.assign(new Error("a staged file belongs to another destination"), { code: "MISROUTED" });
 });
 if (report.errors) finish();
-fs.mkdirSync(dest.localDir, { recursive: true, mode: 0o700 });
 
-// 1. Copy every local .enc file to Drive and verify it by a genuine read.
+// 1. Copy every staged snapshot to Drive and verify it by a genuine read.
 const offsite = await syncOffsite({
   sourceDir: dest.localDir,
   offsiteRoot: dest.offsiteRoot,
   offsiteDir: dest.offsiteDir,
   ledgerPath: dest.ledgerPath,
   sourceCheck: true,
+  isBackupFile: ownedSnapshot,
   deepVerify: DEEP,
   verifySlice: Number(env.MAC_BACKUP_VERIFY_SLICE ?? 12),
   now,
@@ -136,7 +155,45 @@ if (!offsite.ok) {
   finish();
 }
 
-// 2. Upload state from File Provider (Lane 0 finding 1). A file still not
+// 2. Mirror sets: media copied as ordinary files, each read back and hashed.
+let budgetLeft = budgetBytes;
+for (const set of sets.filter((item) => item.kind === "mirror" && isEnabled(item))) {
+  const result = { name: set.name, state: "ok", copied: 0, adopted: 0, deferred: 0, settling: 0, upToDate: 0 };
+  report.mirror.push(result);
+  await step(`mirror-${set.name}`, async () => {
+    try {
+      const walk = walkSet(set, { home: MAC_HOME });
+      if (walk.unreadable.length) throw Object.assign(new Error("unreadable"), { code: "UNREADABLE" });
+      if (walk.missing.length) throw Object.assign(new Error("a source is missing"), { code: "SOURCE_MISSING" });
+      if (set.destination === "personal") {
+        const markers = await probeWorkMarkers(set, walk, { home: MAC_HOME });
+        if (markers.total > 0) throw Object.assign(new Error("work material in a personal set"), { code: "WORK_MARKER" });
+      }
+      const ledger = loadLedger(dest.ledgerPath).ledger;
+      const plan = planMirror(set, walk, ledger, { budgetBytes: Math.max(0, budgetLeft), now });
+      result.upToDate = plan.upToDate;
+      result.settling = plan.settling;
+      result.deferred = plan.deferred;
+      report.seedingBytes += plan.deferredBytes;
+      for (const file of plan.todo) {
+        const outcome = await copyMirrorFile(MAC_HOME, file, { offsiteDir: dest.offsiteDir, ledgerPath: dest.ledgerPath, now });
+        if (outcome.copied) {
+          result.copied += 1;
+          budgetLeft -= outcome.bytes;
+          report.mirrorBytes += outcome.bytes;
+        } else if (outcome.adopted) {
+          result.adopted += 1;
+        }
+      }
+    } catch (error) {
+      result.state = "fail";
+      result.code = error.code ?? error.name ?? "Error";
+      throw error;
+    }
+  });
+}
+
+// 3. Upload state from File Provider (Lane 0 finding 1). A file still not
 // uploaded 48 hours after it was first copied turns the heartbeat red.
 let states = new Map();
 const drivePath = (name) => path.join(dest.offsiteDir, name);
@@ -168,13 +225,13 @@ await step("upload", async () => {
 });
 const isUploaded = (name) => states.get(drivePath(name))?.uploaded === true;
 
-// 3. Local cleanup (plan D6): a local copy goes only when its Drive copy has a
-// valid row from a genuine read, the row still matches both files, and File
+// 4. Local cleanup (plan D6): a staged copy goes only when its Drive copy has
+// a valid row from a genuine read, the row still matches both files, and File
 // Provider says it is uploaded. The newest snapshot of each nightly set stays.
 await step("cleanup", async () => {
   const ledger = loadLedger(dest.ledgerPath).ledger;
   const nightly = new Set(sets.filter((set) => set.cadence === "nightly").map((set) => set.name));
-  const local = fs.readdirSync(dest.localDir).filter((name) => name.endsWith(".enc") && owns(name));
+  const local = fs.readdirSync(dest.localDir).filter(ownedSnapshot);
   const newest = new Map();
   for (const name of local) {
     const parsed = parseSnapshotName(name);
@@ -205,8 +262,8 @@ await step("cleanup", async () => {
   }
 });
 
-// 4. Free the Drive app's cache (Lane 0 finding 9): evict proven, uploaded
-// copies that no longer have a local twin.
+// 5. Free the Drive app's cache (Lane 0 finding 9): evict proven, uploaded
+// copies that have no staged twin.
 await step("evict", async () => {
   const ledger = loadLedger(dest.ledgerPath).ledger;
   const candidates = Object.keys(ledger)
@@ -216,66 +273,54 @@ await step("evict", async () => {
   for (const ok of evictMany(candidates).values()) if (ok) report.evicted += 1;
 });
 
-// 5. Prune Drive (plan D5 and D6) with groups from the one name parser.
-let state = { sets: {} };
+// 6. Prune Drive snapshots (plan D5 and D6). Never when the run state is
+// unreadable (its seeds, anchors and shrink holds protect copies), and never
+// while the clock reads earlier than a previous run (names sort by time).
+let state = null;
 try {
   state = JSON.parse(fs.readFileSync(path.join(MAC_BACKUP_DIR, "state.json"), "utf8"));
+  if (!state || typeof state !== "object" || typeof state.sets !== "object") state = null;
 } catch {
-  state = { sets: {} };
+  state = null;
 }
-await step("prune", async () => {
-  const driveNames = fs.readdirSync(dest.offsiteDir);
-  const { groups, held } = pruneGroups(driveNames, sets, state, now);
-  report.pruneHeld = held.length;
-  const result = pruneOffsite({
-    offsiteDir: dest.offsiteDir,
-    ledgerPath: dest.ledgerPath,
-    ownsName: ownsDataName,
-    groupKey: snapshotGroupKey,
-    groups,
-    isUploaded,
-  });
-  for (const name of result.deleted) {
-    const manifest = manifestNameFor(name);
-    fs.rmSync(drivePath(manifest), { force: true });
-    saveLedgerAtomic(dest.ledgerPath, { [manifest]: null });
-    // Local copies of a pruned snapshot go too, or the next sync would copy
-    // them back as "missing" (the loop Lane 0 finding 1 warned about).
-    fs.rmSync(path.join(dest.localDir, name), { force: true });
-    fs.rmSync(path.join(dest.localDir, manifest), { force: true });
-  }
-  report.pruned = result.deleted.length;
-});
-
-// 6. Retire superseded mirror objects (60 days after the replacement is proven).
-await step("mirror", async () => {
-  for (const set of sets.filter((item) => item.kind === "mirror")) {
-    const mirrorState = loadMirrorState(path.join(MAC_BACKUP_DIR, "mirror-state", `${set.name}.json`));
-    const ledger = loadLedger(dest.ledgerPath).ledger;
-    // The same evidence snapshot pruning needs: a real digest row from a
-    // genuine read that still matches the Drive file, and uploaded.
-    const proven = (name) => {
-      const row = ledger[name];
-      if (!row || !/^[0-9a-f]{64}$/.test(row.sha256 ?? "") || !isUploaded(name)) return false;
-      try {
-        const stat = fs.statSync(drivePath(name));
-        return isLedgerRowValid({ row, targetStat: stat, sourceStat: stat, now, maxAgeMs: Infinity });
-      } catch {
-        return false;
-      }
-    };
-    for (const name of supersededForRemoval(mirrorState, proven, now)) {
-      if (parseMirrorName(name)?.set !== set.name) continue;
-      fs.rmSync(drivePath(name), { force: true });
-      saveLedgerAtomic(dest.ledgerPath, { [name]: null });
+const maxRunAt = Date.parse(state?.nights?.maxRunAt ?? "");
+if (!state) report.pruneSkipped = "STATE_UNREADABLE";
+else if (Number.isFinite(maxRunAt) && now < maxRunAt) report.pruneSkipped = "CLOCK_BACKWARD";
+if (report.pruneSkipped === "STATE_UNREADABLE") {
+  report.errors += 1;
+  report.errorCodes.push("prune:STATE_UNREADABLE");
+}
+if (!report.pruneSkipped) {
+  await step("prune", async () => {
+    const driveNames = fs.readdirSync(dest.offsiteDir);
+    const { groups, held } = pruneGroups(driveNames, sets, state, now);
+    report.pruneHeld = held.length;
+    const result = pruneOffsite({
+      offsiteDir: dest.offsiteDir,
+      ledgerPath: dest.ledgerPath,
+      ownsName: (name) => ownsDataName(name) && ownedSnapshot(name),
+      groupKey: snapshotGroupKey,
+      groups,
+      isUploaded,
+      // Every newer copy's manifest must be proven too: never delete the last
+      // complete data-and-manifest pair (Section 5 review).
+      companionsOf: (name) => [manifestNameFor(name)],
+    });
+    for (const name of result.deleted) {
+      const manifest = manifestNameFor(name);
+      fs.rmSync(drivePath(manifest), { force: true });
+      saveLedgerAtomic(dest.ledgerPath, { [manifest]: null });
+      // Staged copies of a pruned snapshot go too, or the next sync would copy
+      // them back as "missing" (the loop Lane 0 finding 1 warned about).
       fs.rmSync(path.join(dest.localDir, name), { force: true });
-      report.retiredMirrorNames.push(name);
+      fs.rmSync(path.join(dest.localDir, manifest), { force: true });
     }
-  }
-});
+    report.pruned = result.deleted.length;
+  });
+}
 
 // 7. Re-read Drive-only copies from the cloud (plan D7): snapshots after 30
-// days, mirror objects after 90; or everything with --deep-verify.
+// days, mirror files after 90; or everything with --deep-verify.
 await step("reread", async () => {
   const deepMaxBytes = Number(env.MAC_BACKUP_DEEP_MAX_GB ?? 100) * 1024 ** 3;
   const evict = (file) => evictMany([file]).get(file) === true;
@@ -286,7 +331,7 @@ await step("reread", async () => {
     ownsName: owns,
     maxFiles: DEEP ? Infinity : Number(env.MAC_BACKUP_VERIFY_SLICE ?? 12),
     maxBytes: DEEP ? deepMaxBytes : Number(env.MAC_BACKUP_REVERIFY_MAX_BYTES ?? 2 * 1024 ** 3),
-    minAgeMs: DEEP ? 0 : (name) => (parseMirrorName(name) ? 90 * DAY_MS : 30 * DAY_MS),
+    minAgeMs: DEEP ? 0 : (name) => (mirrorSetOf(name, mirrorNames) ? 90 * DAY_MS : 30 * DAY_MS),
     now,
     evict,
   });

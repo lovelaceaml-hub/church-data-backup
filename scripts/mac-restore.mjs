@@ -6,7 +6,7 @@
  * their real place is a manual copy from the rehearsal folder that Anthony
  * approves (docs/USER-MANUAL.md).
  *
- *   node scripts/mac-restore.mjs --rehearse <file.enc>
+ *   node scripts/mac-restore.mjs --rehearse <snapshot file>
  *       tar     extracted with bsdtar
  *       sqlite  written as <set>.db, then integrity_check and row counts
  *       git     each repo rebuilt in an empty repository from the set's anchor
@@ -15,7 +15,9 @@
  *               written beside it
  *   node scripts/mac-restore.mjs --rehearse --set <mirror set> --match <text>     (personal)
  *   node scripts/mac-restore.mjs --rehearse --set <mirror set> --object <n>       (work)
- *   node scripts/mac-restore.mjs --list <file.enc>      manifest entries (personal), counts (work)
+ *       mirror files are ordinary files in Drive; a rehearsal copies matching
+ *       ones from Drive and checks each against its ledger SHA-256
+ *   node scripts/mac-restore.mjs --list <snapshot file>  manifest entries (personal), counts (work)
  *   node scripts/mac-restore.mjs --clean-rehearsal      removes only folders carrying the marker
  *
  * Work sets never print a path: counts only (plan D4).
@@ -27,11 +29,11 @@ import { pathToFileURL } from "node:url";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 
-import { decryptStream, requirePassphrase } from "./lib.mjs";
+import { fileDigest, loadLedger, readStoredStream } from "./lib.mjs";
 import { DESTINATIONS, MAC_BACKUP_DIR, MAC_HOME, SETS } from "./mac-sets.mjs";
-import { decryptManifest, killGroup, manifestNameFor, parseSnapshotName, runCapture, snapshotName } from "./mac-snapshot.mjs";
+import { killGroup, manifestNameFor, parseSnapshotName, readManifest, runCapture } from "./mac-snapshot.mjs";
 import { inspectSqliteFile } from "./sqlite.mjs";
-import { parseMirrorName, readMirrorIndex, restoreMirrorObject } from "./mac-mirror.mjs";
+import { mirrorSetOf } from "./mac-mirror.mjs";
 
 export const REHEARSAL_MARKER = ".mac-rehearsal";
 export const REHEARSAL_ROOT = path.join(MAC_BACKUP_DIR, "rehearsal");
@@ -103,12 +105,12 @@ export function cleanRehearsals() {
 }
 
 function setOfFile(file) {
-  const parsed = parseSnapshotName(path.basename(file)) ?? parseMirrorName(path.basename(file));
+  const parsed = parseSnapshotName(path.basename(file));
   return parsed ? SETS.find((set) => set.name === parsed.set) : null;
 }
 
-async function decryptTo(file, pass, gz, writable) {
-  const { stream, done, kill } = decryptStream(file, pass);
+async function readTo(file, gz, writable) {
+  const { stream, done, kill } = readStoredStream(file);
   try {
     await pipeline([stream, ...(gz ? [zlib.createGunzip()] : []), writable]);
     await done;
@@ -119,16 +121,16 @@ async function decryptTo(file, pass, gz, writable) {
   }
 }
 
-async function decryptJson(file, pass, gz) {
+async function readJson(file, gz) {
   const chunks = [];
   const { Writable } = await import("node:stream");
-  await decryptTo(file, pass, gz, new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback(); } }));
+  await readTo(file, gz, new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback(); } }));
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
 // ------------------------------------------------------------------ tar
 
-async function rehearseTar(file, pass, dir) {
+async function rehearseTar(file, dir) {
   const parsed = parseSnapshotName(path.basename(file));
   const tar = spawn("/usr/bin/tar", ["-x", "-f", "-", "-C", dir], { detached: true, stdio: ["pipe", "ignore", "pipe"] });
   let stderr = "";
@@ -136,7 +138,7 @@ async function rehearseTar(file, pass, dir) {
   tar.stderr.on("data", (chunk) => { stderr += chunk.slice(0, 2000); });
   const exited = new Promise((resolve) => tar.on("close", resolve));
   try {
-    await decryptTo(file, pass, parsed.ext.endsWith(".gz"), tar.stdin);
+    await readTo(file, parsed.ext.endsWith(".gz"), tar.stdin);
   } catch (error) {
     killGroup(tar);
     await exited;
@@ -163,9 +165,9 @@ async function rehearseTar(file, pass, dir) {
 
 // --------------------------------------------------------------- sqlite
 
-async function rehearseSqlite(file, pass, dir, set) {
+async function rehearseSqlite(file, dir, set) {
   const out = path.join(dir, `${set?.name ?? "database"}.db`);
-  await decryptTo(file, pass, true, fs.createWriteStream(out, { mode: 0o600 }));
+  await readTo(file, true, fs.createWriteStream(out, { mode: 0o600 }));
   const info = await inspectSqliteFile(out);
   return { kind: "sqlite", restored: 1, integrityOk: info.integrityOk, tables: Object.keys(info.tables).length, rows: info.rows };
 }
@@ -199,15 +201,15 @@ async function fetchBundle(repo, b64, label, fetchSpecs) {
   }
 }
 
-async function rehearseGit(file, pass, dir) {
-  const doc = await decryptJson(file, pass, true);
-  const manifest = await decryptManifest(findSibling(manifestNameFor(path.basename(file)), path.dirname(file)), pass);
+async function rehearseGit(file, dir) {
+  const doc = await readJson(file, true);
+  const manifest = await readManifest(findSibling(manifestNameFor(path.basename(file)), path.dirname(file)));
   let anchorDoc = null;
   if (!manifest.anchor) {
     if (!manifest.anchorName) refuse("this git snapshot names no anchor");
     const anchorFile = findSibling(manifest.anchorName, path.dirname(file));
     if (!anchorFile) refuse("the anchor snapshot this git snapshot builds on was not found");
-    anchorDoc = await decryptJson(anchorFile, pass, true);
+    anchorDoc = await readJson(anchorFile, true);
   }
   const result = { kind: "git", repos: 0, commits: 0, patchesChecked: 0, patchesFailed: 0, untracked: 0, detached: 0 };
   for (const repo of doc.repos) {
@@ -253,67 +255,63 @@ async function rehearseGit(file, pass, dir) {
 
 // --------------------------------------------------------------- mirror
 
-function newestIndex(set) {
+/**
+ * Mirror files are ordinary files in Drive. A rehearsal copies the chosen
+ * ones from Drive into the rehearsal folder and checks each against the
+ * SHA-256 its ledger row recorded at the genuine read after copying.
+ */
+async function rehearseMirror(set, dir, { match, object }) {
   const dest = DESTINATIONS[set.destination];
-  const names = [];
-  for (const dir of [dest.localDir, dest.offsiteDir]) {
-    if (!fs.existsSync(dir)) continue;
-    for (const name of fs.readdirSync(dir)) {
-      const parsed = parseSnapshotName(name);
-      if (parsed?.set === set.name && parsed.ext === "index.json") names.push({ name, file: path.join(dir, name) });
-    }
-  }
-  names.sort((a, b) => (a.name < b.name ? 1 : -1));
-  return names[0]?.file ?? null;
-}
-
-async function rehearseMirror(set, pass, dir, { match, object }) {
-  const indexFile = newestIndex(set);
-  if (!indexFile) refuse("no index found for this mirror set");
-  const index = await readMirrorIndex(indexFile, pass);
-  const entries = Object.entries(index.entries).sort(([a], [b]) => (a < b ? -1 : 1));
+  const ledger = loadLedger(dest.ledgerPath).ledger;
+  const entries = Object.keys(ledger).filter((key) => mirrorSetOf(key, [set.name]) === set.name).sort();
   let chosen;
   if (set.destination === "work") {
     if (!Number.isInteger(object)) refuse("work mirror sets restore by --object <number>, never by name");
     chosen = entries[object - 1] ? [entries[object - 1]] : [];
   } else {
     if (!match) refuse("personal mirror sets restore by --match <text>");
-    chosen = entries.filter(([rel]) => rel.toLowerCase().includes(String(match).toLowerCase()));
+    chosen = entries.filter((key) => key.toLowerCase().includes(String(match).toLowerCase()));
   }
-  const dest = DESTINATIONS[set.destination];
   let restored = 0;
-  for (const [rel, entry] of chosen) {
-    const objectFile = [dest.localDir, dest.offsiteDir].map((folder) => path.join(folder, entry.object)).find((file) => fs.existsSync(file));
-    if (!objectFile) refuse("an object named in the index was not found");
-    const out = path.join(dir, `object-${String(restored + 1).padStart(3, "0")}`, set.destination === "work" ? "file" : rel);
+  for (const key of chosen) {
+    const source = path.join(dest.offsiteDir, key);
+    if (!fs.existsSync(source)) refuse("a mirrored file named in the ledger was not found on Drive");
+    const out = path.join(dir, `file-${String(restored + 1).padStart(3, "0")}`, set.destination === "work" ? "file" : key);
     fs.mkdirSync(path.dirname(out), { recursive: true, mode: 0o700 });
-    await restoreMirrorObject(objectFile, pass, out, { expectedSha256: entry.contentSha256 });
+    const temp = `${out}.partial-${process.pid}`;
+    fs.copyFileSync(source, temp);
+    fs.chmodSync(temp, 0o600);
+    if (fileDigest(temp) !== ledger[key].sha256) {
+      fs.rmSync(temp, { force: true });
+      refuse("a mirrored file does not match its recorded SHA-256");
+    }
+    fs.renameSync(temp, out);
     restored += 1;
   }
-  return { kind: "mirror", restored, indexEntries: entries.length };
+  return { kind: "mirror", restored, mirroredFiles: entries.length };
 }
 
 // ------------------------------------------------------------------ CLI
 
-export async function rehearse({ file, setName, match, object, pass = requirePassphrase(), dir = newRehearsalDir() }) {
+export async function rehearse({ file, setName, match, object, dir = newRehearsalDir() }) {
   if (setName) {
     const set = SETS.find((item) => item.name === setName);
     if (!set || set.kind !== "mirror") refuse("--set names a mirror set");
-    return { dir, ...(await rehearseMirror(set, pass, dir, { match, object })) };
+    return { dir, ...(await rehearseMirror(set, dir, { match, object })) };
   }
   if (!file || !fs.existsSync(file)) refuse("no such backup file");
   const parsed = parseSnapshotName(path.basename(file));
   if (!parsed?.data) refuse("not a Mac data snapshot");
   const set = setOfFile(file);
-  if (parsed.ext.startsWith("tar")) return { dir, ...(await rehearseTar(file, pass, dir)) };
-  if (parsed.ext === "sqlite.gz") return { dir, ...(await rehearseSqlite(file, pass, dir, set)) };
-  if (parsed.ext === "git.json.gz") return { dir, ...(await rehearseGit(file, pass, dir)) };
+  if (parsed.ext.startsWith("tar")) return { dir, ...(await rehearseTar(file, dir)) };
+  if (parsed.ext === "sqlite.gz") return { dir, ...(await rehearseSqlite(file, dir, set)) };
+  if (parsed.ext === "git.json.gz") return { dir, ...(await rehearseGit(file, dir)) };
   return refuse("unknown snapshot kind");
 }
 
-export async function listSnapshot(file, pass = requirePassphrase()) {
+export async function listSnapshot(file) {
   const set = setOfFile(file);
-  const manifest = await decryptManifest(findSibling(manifestNameFor(path.basename(file)), path.dirname(file)) ?? refuse("manifest not found"), pass);
+  const manifest = await readManifest(findSibling(manifestNameFor(path.basename(file)), path.dirname(file)) ?? refuse("manifest not found"));
   const work = set?.destination !== "personal";
   const lines = [`${manifest.kind} · set ${manifest.set}${manifest.partition ? ` · month ${manifest.partition}` : ""} · taken ${manifest.takenAt}`];
   if (manifest.kind === "mac-tar") {
@@ -340,7 +338,7 @@ async function main() {
     return 0;
   }
   if (!args.includes("--rehearse")) {
-    console.error("Usage: mac-restore.mjs --rehearse <file.enc> | --rehearse --set <mirror> --match <text>|--object <n> | --list <file.enc> | --clean-rehearsal");
+    console.error("Usage: mac-restore.mjs --rehearse <file> | --rehearse --set <mirror> --match <text>|--object <n> | --list <file> | --clean-rehearsal");
     console.error("There is no live-overwrite mode; see docs/USER-MANUAL.md.");
     return 2;
   }
@@ -360,4 +358,3 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-export { snapshotName };

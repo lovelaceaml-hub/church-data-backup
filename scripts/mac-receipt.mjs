@@ -1,9 +1,9 @@
 /**
- * A local run receipt for the Mac data job (plan D11): what ran, what was
- * written, and the verification evidence, as counts, set names and encrypted
- * file digests. Never a source path. Kept in <MAC_BACKUP_DIR>/receipts, newest
- * 90 receipts. The LV Zion receipt endpoint is not used; it accepts only the
- * church Preaching shape.
+ * A local run receipt for the Mac data job (plan D11): what ran and the
+ * verification evidence, as set names, counts and file digests. Never a file
+ * name or a path (Section 5 review): the receipt is refused if any "/"
+ * appears anywhere in it. Kept in <MAC_BACKUP_DIR>/receipts, newest 90. The
+ * LV Zion receipt endpoint is not used; it accepts only the church shape.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +13,7 @@ const KEEP = 90;
 export function buildReceipt({ runId, startedAt, finishedAt, summary, written, reasons }) {
   return {
     kind: "mac-data-backup-receipt",
-    version: 1,
+    version: 2,
     runId,
     startedAt,
     finishedAt,
@@ -26,18 +26,15 @@ export function buildReceipt({ runId, startedAt, finishedAt, summary, written, r
       code: item.code ?? null,
       degraded: Boolean(item.degraded),
     })),
-    written: written.map((item) => ({ name: item.name, destination: item.destination, encryptedBytes: item.encryptedBytes, encryptedSha256: item.encryptedSha256 })),
-    destinations: (summary.destinations ?? []).map((dest) => {
-      const { retiredMirrorNames, ...counts } = dest;
-      return { ...counts, retiredMirrorObjects: retiredMirrorNames?.length ?? 0 };
-    }),
+    written: written.map((item) => ({ destination: item.destination, kind: item.kind, storedBytes: item.storedBytes, sha256: item.sha256 })),
+    destinations: summary.destinations ?? [],
     seedingBytes: summary.seedingBytes,
   };
 }
 
-/** No absolute path may appear anywhere in a receipt. */
+/** No path of any kind may appear in a receipt. */
 export function receiptHasNoPaths(receipt) {
-  return !/(^|["\s])\/(Users|Volumes|private|var|tmp)\//.test(JSON.stringify(receipt));
+  return !JSON.stringify(receipt).includes("/");
 }
 
 export function writeReceipt(dir, receipt) {

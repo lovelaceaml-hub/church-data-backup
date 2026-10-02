@@ -10,7 +10,6 @@ import { TEST_ROOT } from "./_isolate.mjs";
 
 process.env.TMPDIR = fs.mkdtempSync(path.join(TEST_ROOT, "tmpdir-"));
 
-import { decryptFrom } from "../scripts/lib.mjs";
 import { snapshotSqliteFile } from "../scripts/sqlite.mjs";
 import { checkSnapshot, snapshotStamp, writeSqliteSnapshot } from "../scripts/mac-snapshot.mjs";
 
@@ -46,9 +45,9 @@ test("a WAL database with uncheckpointed rows is captured whole and passes its i
   assert.equal(macSqliteTemps().length, before, "the temp copy is removed");
 
   const restored = path.join(scratch("wal-restored"), "restored.db");
-  fs.writeFileSync(restored, zlib.gunzipSync(decryptFrom(result.file, PASS)));
+  fs.writeFileSync(restored, zlib.gunzipSync(fs.readFileSync(result.file)));
   assert.equal(sql(restored, "SELECT count(*) FROM t;"), "5");
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, true);
+  assert.equal((await checkSnapshot(result.file, result.manifestFile)).ok, true);
 });
 
 test("a snapshot finishes while another process commits every 100 ms", async () => {

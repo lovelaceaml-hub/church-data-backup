@@ -365,7 +365,40 @@ export function encryptTo(finalPath, plaintext, pass) {
   fs.renameSync(tempPath, finalPath);
 }
 
-/** Decrypt a .enc file back to a Buffer. Used by verify and restore. */
+/**
+ * Write a backup file as plain bytes (Anthony's decision of 2026-10-02: no
+ * encryption). Atomic like encryptTo: .tmp, chmod 0600, then rename.
+ */
+export function writePlainTo(finalPath, data) {
+  const tempPath = `${finalPath}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, data, { mode: 0o600 });
+    fs.chmodSync(tempPath, 0o600);
+    fs.renameSync(tempPath, finalPath);
+  } catch (error) {
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * The church job's backup files: plain `.json` and `.sqlite` since
+ * 2026-10-02, and the older encrypted `.json.enc` and `.sqlite.enc`. Hidden
+ * files (the ledger, the lock) never count.
+ */
+export function isChurchBackupName(name) {
+  return !name.startsWith(".") && /\.(json|sqlite)(\.enc)?$/.test(name);
+}
+
+/**
+ * Read a church backup file: plain files as they are; the older .enc files
+ * are decrypted, and only then is the Keychain key looked up.
+ */
+export function readBackupFile(file) {
+  return file.endsWith(".enc") ? decryptFrom(file, passphrase()) : fs.readFileSync(file);
+}
+
+/** Decrypt a .enc file back to a Buffer (older backups). Plain files are returned as they are. */
 export function decryptFrom(inputPath, pass) {
   if (!inputPath.endsWith(".enc")) return fs.readFileSync(inputPath);
   const result = spawnSync(
@@ -447,6 +480,53 @@ export async function encryptStreamTo(finalPath, readable, pass, { signal, gzip 
   } finally {
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/**
+ * Stream bytes into a plain backup file (the Mac data job since 2026-10-02,
+ * when Anthony chose no encryption). Same contract as encryptStreamTo:
+ * returns the SHA-256 and size of the content as received (before the
+ * optional gzip) and the stored size; writes .tmp, chmod 0600, renames; on
+ * any error or abort the .tmp is removed.
+ */
+export async function writeStreamTo(finalPath, readable, { signal, gzip = false } = {}) {
+  const tempPath = `${finalPath}.tmp`;
+  const hash = createHash("sha256");
+  let contentBytes = 0;
+  const counter = new Transform({
+    transform(chunk, _encoding, callback) {
+      hash.update(chunk);
+      contentBytes += chunk.length;
+      callback(null, chunk);
+    },
+  });
+  try {
+    if (signal?.aborted) throw Object.assign(new Error("write aborted"), { code: "ABORT_ERR" });
+    const stages = [readable, counter];
+    if (gzip) stages.push(zlib.createGzip({ level: 6 }));
+    stages.push(fs.createWriteStream(tempPath, { mode: 0o600, flags: "wx" }));
+    await pipeline(stages, signal ? { signal } : {});
+    fs.chmodSync(tempPath, 0o600);
+    const storedBytes = fs.statSync(tempPath).size;
+    fs.renameSync(tempPath, finalPath);
+    return { contentSha256: hash.digest("hex"), contentBytes, storedBytes };
+  } catch (error) {
+    readable.destroy?.();
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+/** Read a stored backup file as a stream, in the same shape as decryptStream. */
+export function readStoredStream(file) {
+  const stream = fs.createReadStream(file);
+  const done = new Promise((resolve, reject) => {
+    stream.once("end", resolve);
+    stream.once("close", resolve);
+    stream.once("error", reject);
+  });
+  done.catch(() => {});
+  return { stream, done, kill: () => stream.destroy() };
 }
 
 /**
@@ -579,6 +659,8 @@ export function syncOffsiteOnce({
   // an equal size and an old row. ctime and inode cannot be set back by a
   // tool that restores mtime, and an atomic rename always changes the inode.
   sourceCheck = false,
+  // Which local files are backups to copy (the Mac job passes its own names).
+  isBackupFile = isChurchBackupName,
 } = {}) {
   if (!fs.existsSync(offsiteRoot)) {
     const error = new Error("Google Drive is not mounted or signed in");
@@ -609,7 +691,7 @@ export function syncOffsiteOnce({
     // Ignore errors listing offsite directory for temp sweep
   }
 
-  const files = fs.readdirSync(sourceDir).filter((name) => name.endsWith(".enc")).sort();
+  const files = fs.readdirSync(sourceDir).filter((name) => isBackupFile(name)).sort();
   const perFileTries = Number.isInteger(fileAttempts) && fileAttempts > 0 ? fileAttempts : 4;
   let copied = 0;
   let verified = 0;
@@ -954,6 +1036,7 @@ export async function syncOffsite({
   readFile,
   statFile,
   sourceCheck,
+  isBackupFile,
 } = {}) {
   const effectiveLedgerPath =
     ledgerPath ??
@@ -982,6 +1065,7 @@ export async function syncOffsite({
         readFile,
         statFile,
         sourceCheck,
+        isBackupFile,
       });
       return { ok: true, attempts: attempt, ...result };
     } catch (error) {
@@ -1005,7 +1089,7 @@ export async function syncOffsite({
 
 /** Promote Sunday's daily files independently so one failure cannot block sync. */
 export function promoteWeeklyCopies(dir, date, week) {
-  const files = fs.readdirSync(dir).filter((name) => name.startsWith(`daily-${date}-`) && name.endsWith(".enc"));
+  const files = fs.readdirSync(dir).filter((name) => name.startsWith(`daily-${date}-`) && isChurchBackupName(name));
   const failures = [];
   let copied = 0;
 
@@ -1065,10 +1149,14 @@ export function withTimeout(work, timeoutMs, code = "OFFSITE_TIMEOUT", message =
 }
 
 export function rotate(dir, prefix, source, keep, ext = ".json.enc") {
-  const suffix = `-${source}${ext}`;
+  // `ext` may list several extensions (".json" and the older ".json.enc"), so
+  // plain copies and the encrypted copies before 2026-10-02 share one keep-list
+  // and the old ones age out normally. Names start with a fixed-width date, so
+  // a lexical sort is still a chronological sort.
+  const suffixes = (Array.isArray(ext) ? ext : [ext]).map((item) => `-${source}${item}`);
   const files = fs
     .readdirSync(dir)
-    .filter((name) => name.startsWith(prefix) && name.endsWith(suffix))
+    .filter((name) => name.startsWith(prefix) && suffixes.some((suffix) => name.endsWith(suffix)))
     .sort()
     .reverse();
   const doomed = files.slice(keep);
@@ -1168,6 +1256,9 @@ export function pruneOffsite({
   groupKey,
   groups,
   isUploaded,
+  // Files that must be proven along with each newer kept file (the Mac job
+  // passes its manifest), so the last complete pair is never deleted.
+  companionsOf = () => [],
   statFile = fs.statSync,
   readFile = fs.readFileSync,
   remove = (file) => fs.rmSync(file, { force: true }),
@@ -1241,7 +1332,7 @@ export function pruneOffsite({
         held.push({ name: doomed.name, reason: "no_newer_copy" });
         continue;
       }
-      const reason = newer.map((entry) => proven(entry.name)).find(Boolean);
+      const reason = newer.flatMap((entry) => [entry.name, ...companionsOf(entry.name)]).map((name) => proven(name)).find(Boolean);
       if (reason) {
         held.push({ name: doomed.name, reason });
         continue;

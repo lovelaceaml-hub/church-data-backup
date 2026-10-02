@@ -167,7 +167,8 @@ test("sourceCheck re-copies a rewritten local file of the same size that the led
   const fixedSecond = 1_790_000_000;
   fs.writeFileSync(path.join(sourceDir, name), Buffer.alloc(10240, 1));
   fs.utimesSync(path.join(sourceDir, name), fixedSecond, fixedSecond);
-  syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir, ledgerPath, sourceCheck: true, now: NOW });
+  const isBackupFile = (n) => n.endsWith(".enc");
+  syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir, ledgerPath, sourceCheck: true, isBackupFile, now: NOW });
   assert.ok(loadLedger(ledgerPath).ledger[name].sourceMtimeMs > 0);
 
   // Same size, different bytes, and the old mtime put back: only ctime and
@@ -177,13 +178,13 @@ test("sourceCheck re-copies a rewritten local file of the same size that the led
   fs.writeFileSync(path.join(sourceDir, name), Buffer.alloc(10240, 2));
   fs.utimesSync(path.join(sourceDir, name), fixedSecond, fixedSecond);
   assert.equal(fs.statSync(path.join(sourceDir, name)).mtimeMs, before.mtimeMs);
-  const second = syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir, ledgerPath, sourceCheck: true, now: NOW });
+  const second = syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir, ledgerPath, sourceCheck: true, isBackupFile, now: NOW });
   assert.equal(second.copied, 1, "the changed local file is copied again");
   assert.ok(fs.readFileSync(path.join(offsiteDir, name)).equals(Buffer.alloc(10240, 2)));
 
   // Without sourceCheck (the church job's behaviour) rows carry no sourceMtimeMs.
   const churchLedger = path.join(sourceDir, "church.json");
-  syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir: path.join(offsiteRoot, "church"), ledgerPath: churchLedger, now: NOW });
+  syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir: path.join(offsiteRoot, "church"), ledgerPath: churchLedger, isBackupFile, now: NOW });
   assert.equal(loadLedger(churchLedger).ledger[name].sourceMtimeMs, undefined);
 });
 

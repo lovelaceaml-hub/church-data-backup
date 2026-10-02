@@ -11,7 +11,6 @@ import { TEST_ROOT } from "./_isolate.mjs";
 
 const SCRIPTS = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "scripts");
 const HOME = process.env.MAC_BACKUP_HOME;
-const PASS = "test-passphrase-not-a-secret";
 const ENV = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_NOSYSTEM: "1" };
 
 function write(rel, content, when = new Date(Date.now() - 5 * 86400000)) {
@@ -54,7 +53,7 @@ write("Projects/app/idea.txt", "untracked\n");
 
 fs.mkdirSync(process.env.MAC_BACKUP_OFFSITE_ROOT, { recursive: true });
 const runner = spawnSync(process.execPath, [path.join(SCRIPTS, "mac-backup.mjs")], {
-  env: { ...process.env, BACKUP_PASSPHRASE: PASS, MAC_BACKUP_TEST_UPLOAD_STATE: uploads, MAC_BACKUP_TEST_FREE_GB: "100", MAC_BACKUP_OFFSITE_RETRY_MS: "0", MAC_BACKUP_DEADLINE: "23:59" },
+  env: { ...process.env, MAC_BACKUP_TEST_UPLOAD_STATE: uploads, MAC_BACKUP_TEST_FREE_GB: "100", MAC_BACKUP_OFFSITE_RETRY_MS: "0", MAC_BACKUP_DEADLINE: "23:59" },
   encoding: "utf8",
 });
 
@@ -72,32 +71,32 @@ test("the synthetic night ran clean", () => {
 });
 
 test("a tar snapshot rehearses byte for byte", async () => {
-  const [file] = find("personal", /-notes\.tar\.gz\.enc$/);
-  const result = await rehearse({ file, pass: PASS });
+  const [file] = find("personal", /-notes\.tar\.gz$/);
+  const result = await rehearse({ file });
   assert.equal(result.kind, "tar");
   assert.equal(fs.readFileSync(path.join(result.dir, "notes/sub dir/two.md"), "utf8"), "second note\n");
   assert.ok(fs.existsSync(path.join(result.dir, REHEARSAL_MARKER)));
 });
 
 test("each month of a partitioned set rehearses on its own", async () => {
-  const files = find("work", /-chats\.m\d{4}-\d{2}\.tar\.gz\.enc$/);
+  const files = find("work", /-chats\.m\d{4}-\d{2}\.tar\.gz$/);
   assert.equal(files.length, 2);
   for (const file of files) {
-    const result = await rehearse({ file, pass: PASS });
+    const result = await rehearse({ file });
     assert.equal(result.restored, 1);
   }
 });
 
 test("a database rehearses with integrity and row counts", async () => {
-  const [file] = find("work", /-work-db\.sqlite\.gz\.enc$/);
-  const result = await rehearse({ file, pass: PASS });
+  const [file] = find("work", /-work-db\.sqlite\.gz$/);
+  const result = await rehearse({ file });
   assert.equal(result.integrityOk, true);
   assert.equal(result.rows, 3);
 });
 
 test("a git snapshot rebuilds the repo from its anchor in an empty repository and checks the patch", async () => {
-  const [file] = find("personal", /-code\.git\.json\.gz\.enc$/);
-  const result = await rehearse({ file, pass: PASS });
+  const [file] = find("personal", /-code\.git\.json\.gz$/);
+  const result = await rehearse({ file });
   assert.equal(result.repos, 1);
   assert.ok(result.commits >= 1);
   assert.equal(result.patchesChecked, 1);
@@ -105,14 +104,14 @@ test("a git snapshot rebuilds the repo from its anchor in an empty repository an
   assert.equal(result.untracked, 1);
 });
 
-test("mirror objects rehearse by name for personal sets and only by number for work sets", async () => {
-  const personal = await rehearse({ setName: "media", match: "holiday", pass: PASS });
+test("mirrored files rehearse by name for personal sets and only by number for work sets", async () => {
+  const personal = await rehearse({ setName: "media", match: "holiday" });
   assert.equal(personal.restored, 1);
-  const work = await rehearse({ setName: "scans", object: 1, pass: PASS });
+  const work = await rehearse({ setName: "scans", object: 1 });
   assert.equal(work.restored, 1);
   const restoredWork = fs.readdirSync(work.dir, { recursive: true }).map(String);
-  assert.ok(!restoredWork.some((name) => name.includes("Patient")), "a work object restores under a neutral name");
-  await assert.rejects(rehearse({ setName: "scans", match: "Patient", pass: PASS }), /by --object/);
+  assert.ok(!restoredWork.some((name) => name.includes("Patient")), "a work file restores under a neutral name");
+  await assert.rejects(rehearse({ setName: "scans", match: "Patient" }), /by --object/);
 });
 
 test("a rehearsal target outside the rehearsal folder, or inside a backed-up folder, is refused", () => {
@@ -123,17 +122,17 @@ test("a rehearsal target outside the rehearsal folder, or inside a backed-up fol
 });
 
 test("a work set listing prints counts, never a path", async () => {
-  const [file] = find("work", /-chats\.m2026-09\.tar\.gz\.enc$/);
-  const lines = await listSnapshot(file, PASS);
+  const [file] = find("work", /-chats\.m2026-09\.tar\.gz$/);
+  const lines = await listSnapshot(file);
   assert.ok(lines.some((line) => /1 entries/.test(line)));
   assert.ok(!lines.some((line) => line.includes("chats/")), lines.join("\n"));
-  const [personal] = find("personal", /-notes\.tar\.gz\.enc$/);
-  assert.ok((await listSnapshot(personal, PASS)).some((line) => line.includes("notes/one.txt")), "personal listings show entries");
+  const [personal] = find("personal", /-notes\.tar\.gz$/);
+  assert.ok((await listSnapshot(personal)).some((line) => line.includes("notes/one.txt")), "personal listings show entries");
 });
 
 test("verify passes on every set, and cleaning removes only marked rehearsal folders", async () => {
   const lines = [];
-  assert.equal(await verify({ pass: PASS, log: (line) => lines.push(line) }), 0, lines.join("\n"));
+  assert.equal(await verify({ log: (line) => lines.push(line) }), 0, lines.join("\n"));
   const stranger = path.join(REHEARSAL_ROOT, "keep-me");
   fs.mkdirSync(stranger, { recursive: true });
   assert.ok(cleanRehearsals() >= 1);

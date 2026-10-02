@@ -49,6 +49,11 @@ function storagePath(name, fallback) {
 }
 
 export const MAC_HOME = process.env.MAC_BACKUP_HOME ?? REAL_HOME;
+/**
+ * Test hooks (MAC_BACKUP_TEST_*) are honoured only when the job runs against
+ * a synthetic home, never against Anthony's real one (Section 5 review).
+ */
+export const TEST_MODE = MAC_HOME !== REAL_HOME;
 export const MAC_BACKUP_DIR = process.env.MAC_BACKUP_DIR ?? path.join(REAL_HOME, "Backups", "mac-data");
 export const MAC_OFFSITE_ROOT = process.env.MAC_BACKUP_OFFSITE_ROOT ?? storagePath(
   "googleDriveMyDrive",
@@ -470,7 +475,7 @@ const CATALOG = [
  */
 function loadCatalog() {
   const file = process.env.MAC_BACKUP_TEST_SETS;
-  if (!file || MAC_HOME === REAL_HOME) return CATALOG;
+  if (!file || !TEST_MODE) return CATALOG;
   return JSON.parse(fs.readFileSync(file, "utf8")).map((fields) => set(fields));
 }
 
@@ -534,8 +539,8 @@ export function assertDestinationAllowed(set, offsiteDir, offsiteRoot = MAC_OFFS
   if (WORK_SENSITIVITIES.has(set.sensitivity) && set.destination !== "work") refuse(`a ${set.sensitivity} set must go to work`);
   if (set.destination === "work") {
     if (parts[0] !== "Work" || parts[1] !== "OptimuMedicine") refuse("a work set must stay under Work/OptimuMedicine");
-  } else if (parts[0] === "Work") {
-    refuse("a personal set may not go under Work");
+  } else if (parts[0] !== "Automation" || parts[1] !== "Backups") {
+    refuse("a personal set must stay under Automation/Backups");
   }
   return target;
 }

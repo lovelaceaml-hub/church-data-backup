@@ -116,7 +116,6 @@ export function pathKey(setName, rel) {
 export function redReasons(summary) {
   const reasons = [];
   if (summary.lockBusy) reasons.push("lock busy");
-  if (summary.passphraseMissing) reasons.push("passphrase unavailable");
   if (summary.setsFailed > 0) reasons.push(`${summary.setsFailed} set${summary.setsFailed === 1 ? "" : "s"} failed`);
   for (const dest of summary.destinations ?? []) {
     if (!dest.syncOk) reasons.push(`${dest.name} sync failed`);

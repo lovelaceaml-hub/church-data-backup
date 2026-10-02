@@ -1,12 +1,13 @@
 /**
  * Snapshot writers for the Mac data job: tar, sqlite and git (plan D3), each
- * streamed straight into openssl so no plaintext snapshot touches the disk,
- * plus the check that decrypts every new file before it counts as done.
+ * streamed straight into their backup file, plus the check that reads every
+ * new file back before it counts as done. Plain files since 2026-10-02:
+ * Anthony chose no encryption ("I don't need anything to be locked").
  *
  * File names (plan D4, Lane 0 finding 6). A snapshot is never written under a
  * name that already exists: the stamp carries the UTC second.
  *
- *   mac-<YYYYMMDDTHHMMSSZ>-<set>[.m<YYYY-MM>].<ext>.enc
+ *   mac-<YYYYMMDDTHHMMSSmmmZ>-<set>[.m<YYYY-MM>].<ext>
  *   ext: tar | tar.gz | sqlite.gz | git.json.gz        (the data)
  *        manifest.json                                 (what is inside)
  *        index.json                                    (mirror sets, Section 4)
@@ -29,26 +30,27 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 
-import { decryptStream, encryptStreamTo, encryptTo } from "./lib.mjs";
+import { readStoredStream, writePlainTo, writeStreamTo } from "./lib.mjs";
 import { snapshotSqliteFile, inspectSqliteFile } from "./sqlite.mjs";
 import { hasSecretContent, hasWorkMarker, isSecretName, oldProjectPathspec } from "./mac-walk.mjs";
 
 // ------------------------------------------------------------------- names
 
-const NAME_PATTERN = /^mac-(\d{8}T\d{6}Z)-([a-z0-9]+(?:-[a-z0-9]+)*)(?:\.m(\d{4}-\d{2}))?\.(tar|tar\.gz|sqlite\.gz|git\.json\.gz|manifest\.json|index\.json)\.enc$/;
+const NAME_PATTERN = /^mac-(\d{8}T\d{9}Z)-([a-z0-9]+(?:-[a-z0-9]+)*)(?:\.m(\d{4}-\d{2}))?\.(tar|tar\.gz|sqlite\.gz|git\.json\.gz|manifest\.json)$/;
 export const DATA_EXTS = new Set(["tar", "tar.gz", "sqlite.gz", "git.json.gz"]);
 
+/** UTC down to the millisecond, so two runs never share a name (Section 5 review). */
 export function snapshotStamp(date = new Date()) {
-  return date.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[-:]/g, "");
+  return date.toISOString().replace(/[-:.]/g, "");
 }
 
 export function stampToDate(stamp) {
-  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp);
-  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])) : null;
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z$/.exec(stamp);
+  return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7])) : null;
 }
 
 export function snapshotName({ stamp, set, partition = null, ext }) {
-  return `mac-${stamp}-${set}${partition ? `.m${partition}` : ""}.${ext}.enc`;
+  return `mac-${stamp}-${set}${partition ? `.m${partition}` : ""}.${ext}`;
 }
 
 /** Parse a name this job writes; anything else (church files, strangers) returns null. */
@@ -75,10 +77,10 @@ function refuseExisting(file) {
   }
 }
 
-function writeManifest(outDir, dataName, manifest, pass) {
+function writeManifest(outDir, dataName, manifest) {
   const file = path.join(outDir, manifestNameFor(dataName));
   refuseExisting(file);
-  encryptTo(file, Buffer.from(JSON.stringify(manifest), "utf8"), pass);
+  writePlainTo(file, Buffer.from(`${JSON.stringify(manifest, null, 1)}\n`, "utf8"));
   return file;
 }
 
@@ -375,7 +377,7 @@ export function tarStream(items, { home, sources = new Map(), signal, stats }) {
  * changing after three fresh reads it is listed as unstable and the result is
  * degraded (Section 5 turns three degraded nights for the same file red).
  */
-export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, signal, partition = null, files = walk.files, sqliteTimeoutMs } = {}) {
+export async function writeTarSnapshot(set, walk, { home, outDir, stamp, signal, partition = null, files = walk.files, sqliteTimeoutMs } = {}) {
   const ext = set.compress ? "tar.gz" : "tar";
   const name = snapshotName({ stamp, set: set.name, partition, ext });
   const file = path.join(outDir, name);
@@ -400,7 +402,7 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
     items.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 
     const stats = {};
-    const result = await encryptStreamTo(file, tarStream(items, { home, sources, signal, stats }), pass, { signal, gzip: set.compress });
+    const result = await writeStreamTo(file, tarStream(items, { home, sources, signal, stats }), { signal, gzip: set.compress });
     const manifest = {
       kind: "mac-tar",
       version: 1,
@@ -410,8 +412,8 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
       entries: [...stats.entries.values()],
       tarEntries: stats.tarEntries,
       compressed: Boolean(set.compress),
-      plaintextSha256: result.plaintextSha256,
-      plaintextBytes: result.plaintextBytes,
+      contentSha256: result.contentSha256,
+      contentBytes: result.contentBytes,
       vanished: stats.vanished,
       changedDuringRead: stats.changedDuringRead,
       unstable: stats.unstable,
@@ -419,7 +421,7 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
       heldBack: walk.heldBack?.length ?? 0,
       sqlite,
     };
-    const manifestFile = writeManifest(outDir, name, manifest, pass);
+    const manifestFile = writeManifest(outDir, name, manifest);
     // A torn file (changed, then gone before its re-read) may sit in the
     // archive as a padded or partial copy: the snapshot is not ok.
     if (stats.torn.length) problems.push(`${stats.torn.length} file(s) torn during the read`);
@@ -430,7 +432,7 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
       ok: problems.length === 0,
       degraded: stats.unstable.length > 0 || stats.torn.length > 0,
       problems,
-      encryptedBytes: result.encryptedBytes,
+      storedBytes: result.storedBytes,
     };
   } finally {
     for (const cleanup of cleanups) cleanup();
@@ -439,14 +441,14 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
 
 // --------------------------------------------------------- sqlite snapshot
 
-export async function writeSqliteSnapshot(set, { home, outDir, stamp, pass, signal, timeoutMs } = {}) {
+export async function writeSqliteSnapshot(set, { home, outDir, stamp, signal, timeoutMs } = {}) {
   const name = snapshotName({ stamp, set: set.name, ext: "sqlite.gz" });
   const file = path.join(outDir, name);
   refuseExisting(file);
   const lock = set.sqlite.lock ? { file: path.join(home, set.sqlite.lock), waitSeconds: 600 } : undefined;
   const snap = await snapshotSqliteFile(path.join(home, set.sqlite.db), { lock, timeoutMs, signal });
   try {
-    const result = await encryptStreamTo(file, fs.createReadStream(snap.tmpPath), pass, { signal, gzip: true });
+    const result = await writeStreamTo(file, fs.createReadStream(snap.tmpPath), { signal, gzip: true });
     const manifest = {
       kind: "mac-sqlite",
       version: 1,
@@ -455,10 +457,10 @@ export async function writeSqliteSnapshot(set, { home, outDir, stamp, pass, sign
       integrityOk: snap.integrityOk,
       tables: snap.tables,
       rows: snap.rows,
-      plaintextSha256: result.plaintextSha256,
-      plaintextBytes: result.plaintextBytes,
+      contentSha256: result.contentSha256,
+      contentBytes: result.contentBytes,
     };
-    const manifestFile = writeManifest(outDir, name, manifest, pass);
+    const manifestFile = writeManifest(outDir, name, manifest);
     // Saved even when the integrity check fails (it may be the only copy), but
     // the set is reported as failed so the alarm fires, as the church job does.
     return {
@@ -468,7 +470,7 @@ export async function writeSqliteSnapshot(set, { home, outDir, stamp, pass, sign
       ok: snap.integrityOk,
       degraded: false,
       problems: snap.integrityOk ? [] : ["sqlite integrity check failed"],
-      encryptedBytes: result.encryptedBytes,
+      storedBytes: result.storedBytes,
     };
   } finally {
     snap.cleanup();
@@ -864,7 +866,7 @@ export async function inspectGitSet(set, { home }) {
  * one, or for a repo the anchor does not cover, the capture carries full
  * history and this snapshot becomes the new anchor (manifest `anchor: true`).
  */
-export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal, anchor = null } = {}) {
+export async function writeGitSnapshot(set, { home, outDir, stamp, signal, anchor = null } = {}) {
   const name = snapshotName({ stamp, set: set.name, ext: "git.json.gz" });
   const file = path.join(outDir, name);
   refuseExisting(file);
@@ -894,7 +896,7 @@ export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal,
     for (let i = 0; i < repos.length; i += 1) yield Buffer.from(i ? `,${repos[i]}` : repos[i]);
     yield Buffer.from("]}");
   }
-  const result = await encryptStreamTo(file, Readable.from(documentChunks()), pass, { signal, gzip: true });
+  const result = await writeStreamTo(file, Readable.from(documentChunks()), { signal, gzip: true });
   const summary = repos.map((json) => {
     const repo = JSON.parse(json);
     return {
@@ -920,11 +922,11 @@ export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal,
     anchorName: isAnchor ? name : (anchor?.name ?? null),
     tips: Object.fromEntries(parsedRepos.map((repo) => [repo.rel, repo.tips])),
     repos: summary,
-    plaintextSha256: result.plaintextSha256,
-    plaintextBytes: result.plaintextBytes,
+    contentSha256: result.contentSha256,
+    contentBytes: result.contentBytes,
   };
-  const manifestFile = writeManifest(outDir, name, manifest, pass);
-  return { file, manifestFile, manifest, ok: problems.length === 0, degraded: false, problems, encryptedBytes: result.encryptedBytes };
+  const manifestFile = writeManifest(outDir, name, manifest);
+  return { file, manifestFile, manifest, ok: problems.length === 0, degraded: false, problems, storedBytes: result.storedBytes };
 }
 
 /**
@@ -1061,33 +1063,33 @@ export function tarReader({ capture = new Map() } = {}) {
   return transform;
 }
 
-async function decryptManifest(manifestPath, pass) {
-  const { stream, done } = decryptStream(manifestPath, pass);
+async function readManifest(manifestPath) {
+  const { stream, done } = readStoredStream(manifestPath);
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
   await done;
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-export { decryptManifest };
+export { readManifest };
 
 /**
- * Prove a new snapshot before it counts (plan D7): decrypt as a stream,
- * gunzip when needed, compare the plaintext SHA-256 with the manifest, and
+ * Prove a new snapshot before it counts (plan D7): read it back as a stream,
+ * gunzip when needed, compare the content SHA-256 with the manifest, and
  * read the content back with an independent tool: bsdtar lists the tar
  * entries, sqlite3 checks integrity and counts, git lists each bundle's heads.
  * Returns { ok, reason }. Never throws for a bad file; a bad file is !ok.
  */
-export async function checkSnapshot(encPath, manifestPath, pass, { signal, timeoutMs = 30 * 60 * 1000 } = {}) {
+export async function checkSnapshot(dataPath, manifestPath, { signal, timeoutMs = 30 * 60 * 1000 } = {}) {
   let manifest;
   try {
-    manifest = await decryptManifest(manifestPath, pass);
+    manifest = await readManifest(manifestPath);
   } catch {
     return { ok: false, reason: "manifest unreadable" };
   }
-  const parsed = parseSnapshotName(path.basename(encPath));
+  const parsed = parseSnapshotName(path.basename(dataPath));
   const gz = parsed ? parsed.ext.endsWith(".gz") : false;
-  const { stream, done, kill } = decryptStream(encPath, pass);
+  const { stream, done, kill } = readStoredStream(dataPath);
   const hash = createHash("sha256");
   let bytes = 0;
   const tap = new Transform({
@@ -1184,11 +1186,11 @@ export async function checkSnapshot(encPath, manifestPath, pass, { signal, timeo
   } catch (error) {
     kill();
     await done.catch(() => {});
-    return { ok: false, reason: error.code === "DECRYPT_FAILED" ? "could not decrypt" : `check failed (${error.code ?? error.name})` };
+    return { ok: false, reason: `check failed (${error.code ?? error.name})` };
   }
 
   const digest = hash.digest("hex");
-  if (digest !== manifest.plaintextSha256 || bytes !== manifest.plaintextBytes) return { ok: false, reason: "plaintext hash differs from the manifest" };
+  if (digest !== manifest.contentSha256 || bytes !== manifest.contentBytes) return { ok: false, reason: "content hash differs from the manifest" };
   if (manifest.kind === "mac-tar" && (manifest.torn ?? []).length) return { ok: false, reason: "a file was torn during the read" };
   return { ok: true, manifest };
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Nightly encrypted backup of the data on this Mac that exists nowhere else.
- * A separate job from scripts/backup.mjs (plan D1), sharing its passphrase,
+ * Nightly backup of the data on this Mac that exists nowhere else.
+ * A separate job from scripts/backup.mjs (plan D1), sharing its
  * lock file and offsite verification code.
  *
  *   node scripts/mac-backup.mjs --dry-run           # what each set would take; writes nothing
@@ -16,19 +16,20 @@
  * prints a path of a work set (counts and sizes only, plan D4).
  *
  * The real run (plan Section 5, with Lane 0 findings 1, 6, 7, 9, 10, 19):
- *   1. one Mac run at a time (its own run lock), passphrase (never generated),
- *      free space as macOS counts it for important work;
+ *   1. one Mac run at a time (its own run lock), free space as macOS counts
+ *      it for important work;
  *   2. snapshots into the local staging folders, nightly sets first, then due
- *      weekly and once sets, then mirrors within the nightly upload budget;
- *      each set has its own deadline and is decrypted and checked before it
- *      counts; nothing here touches Google Drive;
- *   3. one child process per destination does all the Drive work under the
- *      shared backup lock and a deadline that ends before Watchman's 08:00
- *      check (scripts/mac-offsite.mjs);
+ *      weekly and once sets within the nightly budget; each set has its own
+ *      deadline and is read back and checked before it counts; nothing here
+ *      touches Google Drive;
+ *   3. one child process per destination does all the Drive work, mirror
+ *      copies included, under the shared backup lock and one deadline that
+ *      ends before Watchman's 08:00 check (scripts/mac-offsite.mjs);
  *   4. a local receipt and one heartbeat line, counts only.
+ *
+ * Plain files, no encryption, since 2026-10-02 (Anthony's decision).
  */
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,7 +39,6 @@ import {
   fileDigest,
   heartbeat,
   loadLedger,
-  requirePassphrase,
   runNodeChild,
   runUnderLock,
 } from "./lib.mjs";
@@ -51,6 +51,7 @@ import {
   MAC_JOB,
   MAC_LOCK_FILE,
   SETS,
+  TEST_MODE,
   assertDestinationAllowed,
   isEnabled,
 } from "./mac-sets.mjs";
@@ -64,16 +65,6 @@ import {
   writeSqliteSnapshot,
   writeTarSnapshot,
 } from "./mac-snapshot.mjs";
-import {
-  loadMirrorState,
-  mirrorNameKey,
-  planMirror,
-  recordMirrorWrite,
-  restoreMirrorObject,
-  saveMirrorState,
-  writeMirrorIndex,
-  writeMirrorObject,
-} from "./mac-mirror.mjs";
 import { PRUNE_HOLD_MS, anchorDue, heartbeatDetail, isDue, pathKey, redReasons, shrinkCheck, stateKey } from "./mac-policy.mjs";
 import { buildReceipt, latestReceipt, writeReceipt } from "./mac-receipt.mjs";
 
@@ -181,8 +172,10 @@ const env = process.env;
 const DEEP_VERIFY = args.includes("--deep-verify");
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
-const clock = () => (env.MAC_BACKUP_TEST_NOW ? Date.parse(env.MAC_BACKUP_TEST_NOW) + (Date.now() - STARTED_AT) : Date.now());
 const STARTED_AT = Date.now();
+// Test hooks are honoured only in a synthetic test home (Section 5 review).
+const testHook = (name) => (TEST_MODE ? env[name] : undefined);
+const clock = () => (testHook("MAC_BACKUP_TEST_NOW") ? Date.parse(testHook("MAC_BACKUP_TEST_NOW")) + (Date.now() - STARTED_AT) : Date.now());
 
 function beat(ok, detail) {
   heartbeat(ok, detail, { job: MAC_JOB, target: MAC_HEARTBEAT });
@@ -205,7 +198,7 @@ function runDeadline(now) {
 }
 
 function freeBytes() {
-  if (env.MAC_BACKUP_TEST_FREE_GB !== undefined) return Number(env.MAC_BACKUP_TEST_FREE_GB) * GB;
+  if (testHook("MAC_BACKUP_TEST_FREE_GB") !== undefined) return Number(testHook("MAC_BACKUP_TEST_FREE_GB")) * GB;
   fs.mkdirSync(MAC_BACKUP_DIR, { recursive: true, mode: 0o700 });
   return importantFreeBytes(MAC_BACKUP_DIR);
 }
@@ -214,15 +207,6 @@ function withDeadline(ms, work) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   return work(controller.signal).finally(() => clearTimeout(timer));
-}
-
-async function verifyMirrorObject(file, expectedSha, pass) {
-  try {
-    await restoreMirrorObject(file, pass, null, { expectedSha256: expectedSha });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function realRun() {
@@ -242,8 +226,9 @@ async function realRun() {
     return runLock.status;
   }
 
-  const startedAt = new Date(clock()).toISOString();
-  const runId = snapshotStamp(new Date(clock()));
+  const now = clock();
+  const startedAt = new Date(now).toISOString();
+  const runId = snapshotStamp(new Date(now));
   const stamp = runId;
   const summary = {
     sets: [],
@@ -260,21 +245,16 @@ async function realRun() {
   };
   const written = [];
 
-  let pass;
-  try {
-    pass = requirePassphrase();
-  } catch {
-    summary.passphraseMissing = true;
-    const reasons = redReasons(summary);
-    beat(false, heartbeatDetail(summary));
-    console.error(`!! ${reasons.join(", ")}`);
-    return 1;
-  }
-
   const state = loadState();
+  state.version = 1;
   state.sets ??= {};
   state.nights ??= {};
-  const now = clock();
+  // Names sort by time. If the clock now reads earlier than an earlier run,
+  // pruning waits until it has passed that run again (Section 5 review).
+  const priorMax = Date.parse(state.nights.maxRunAt ?? "");
+  if (!Number.isFinite(priorMax) || now > priorMax) state.nights.maxRunAt = startedAt;
+  else summary.clockBehind = true;
+
   const deadline = runDeadline(now);
   const budget = Number(env.MAC_BACKUP_UPLOAD_BUDGET_MB ?? 4096) * MB;
   const setTimeoutMs = Number(env.MAC_BACKUP_SET_TIMEOUT_MS ?? 30 * 60 * 1000);
@@ -287,7 +267,6 @@ async function realRun() {
   let used = 0;
 
   for (const dest of Object.values(DESTINATIONS)) fs.mkdirSync(dest.localDir, { recursive: true, mode: 0o700 });
-  const nameKey = mirrorNameKey(pass);
   console.log(`Mac data backup — ${new Date(now).toLocaleString()}`);
 
   const order = { nightly: 0, weekly: 1, once: 1 };
@@ -297,6 +276,8 @@ async function realRun() {
   const logRecord = (set, record) => {
     console.log(`  ${record.state === "fail" ? "!!" : "ok"} ${set.destination.padEnd(8)} ${set.name.padEnd(24)} ${record.state}${record.code ? ` (${record.code})` : ""}${record.note ? ` · ${record.note}` : ""}`);
   };
+  const mirrorRecords = new Map();
+
   for (const set of runnable) {
     const dest = DESTINATIONS[set.destination];
     const record = { name: set.name, destination: set.destination, state: "ok" };
@@ -313,6 +294,20 @@ async function realRun() {
       logRecord(set, record);
       continue;
     }
+    if (set.kind === "mirror") {
+      // Mirror sets copy straight to Drive, so the offsite child runs them.
+      if (budgeted && skipBudgeted) {
+        diskSkipped = true;
+        record.state = "skipped";
+        record.code = "LOW_DISK";
+        summary.setsOk += 1;
+        logRecord(set, record);
+        continue;
+      }
+      record.state = "offsite";
+      mirrorRecords.set(set.name, record);
+      continue;
+    }
     if (budgeted && skipBudgeted) {
       diskSkipped = true;
       record.state = "skipped";
@@ -321,7 +316,8 @@ async function realRun() {
       logRecord(set, record);
       continue;
     }
-    if (budgeted && clock() > deadline - 75 * 60 * 1000) {
+    // Leave the Drive phase at least 45 minutes before the deadline.
+    if (clock() > deadline - 45 * 60 * 1000) {
       record.state = "deferred";
       record.code = "DEADLINE";
       summary.setsOk += 1;
@@ -329,7 +325,7 @@ async function realRun() {
       continue;
     }
     try {
-      await withDeadline(setTimeoutMs, async (signal) => {
+      await withDeadline(Math.min(setTimeoutMs, Math.max(60_000, deadline - 45 * 60 * 1000 - clock())), async (signal) => {
         const outDir = dest.localDir;
         if (set.kind === "git") {
           const fingerprint = await gitFingerprint(set, { home: MAC_HOME });
@@ -339,20 +335,28 @@ async function realRun() {
             return;
           }
           const anchor = anchorDue(set, entry, now) ? null : entry.anchor;
-          const result = await writeGitSnapshot(set, { home: MAC_HOME, outDir, stamp, pass, signal, anchor });
-          const check = await checkSnapshot(result.file, result.manifestFile, pass, { signal });
+          const result = await writeGitSnapshot(set, { home: MAC_HOME, outDir, stamp, signal, anchor });
+          const check = await checkSnapshot(result.file, result.manifestFile, { signal });
           if (!check.ok) {
             fs.rmSync(result.file, { force: true });
             fs.rmSync(result.manifestFile, { force: true });
             throw Object.assign(new Error(check.reason), { code: "CHECK_FAILED" });
           }
           written.push(writtenEntry(set, result));
-          used += result.encryptedBytes;
+          used += result.storedBytes;
           const name = path.basename(result.file);
           const anchorFields = result.manifest.anchor
             ? { anchor: { name, takenAt: new Date(now).toISOString(), tips: result.manifest.tips }, anchors: [...(entry?.anchors ?? []), name].slice(-3) }
             : {};
-          state.sets[set.name] = { ...entry, ...anchorFields, fingerprint, writtenAt: new Date(now).toISOString(), lastName: name };
+          // The fingerprint is recorded only for a capture that passed every
+          // check, so a failed one is retried the next night (Section 5 review).
+          state.sets[set.name] = {
+            ...entry,
+            ...anchorFields,
+            ...(result.ok ? { fingerprint } : {}),
+            writtenAt: new Date(now).toISOString(),
+            lastName: name,
+          };
           if (!result.ok) throw Object.assign(new Error("git capture problems"), { code: "GIT_PROBLEMS" });
           return;
         }
@@ -372,43 +376,6 @@ async function realRun() {
         if (set.destination === "personal") {
           const markers = await probeWorkMarkers(set, walk, { home: MAC_HOME });
           if (markers.total > 0) throw Object.assign(new Error("work material in a personal set"), { code: "WORK_MARKER" });
-        }
-
-        if (set.kind === "mirror") {
-          const statePath = path.join(MAC_BACKUP_DIR, "mirror-state", `${set.name}.json`);
-          const mirrorState = loadMirrorState(statePath);
-          const ledger = loadLedger(dest.ledgerPath).ledger;
-          const existingNames = new Set([...Object.keys(ledger), ...fs.readdirSync(outDir)]);
-          const plan = planMirror(set, walk, mirrorState, { nameKey, budgetBytes: Math.max(0, budget - used), now, existingNames });
-          if (used >= budget && plan.todo.length) {
-            summary.seedingBytes += plan.bytes;
-            plan.todo = [];
-          }
-          for (const file of plan.adopted) recordMirrorWrite(mirrorState, file, null, now);
-          let changed = plan.adopted.length > 0;
-          for (const file of plan.todo) {
-            if (signal.aborted) throw Object.assign(new Error("set timed out"), { code: "SET_TIMEOUT" });
-            const result = await writeMirrorObject(set, file, { home: MAC_HOME, outDir, pass, signal });
-            if (result.changed) continue;
-            if (!(await verifyMirrorObject(result.file, result.contentSha256, pass))) {
-              fs.rmSync(result.file, { force: true });
-              throw Object.assign(new Error("a mirror object did not verify"), { code: "CHECK_FAILED" });
-            }
-            recordMirrorWrite(mirrorState, file, result, now);
-            used += result.encryptedBytes;
-            written.push({ name: path.basename(result.file), destination: set.destination, encryptedBytes: result.encryptedBytes, encryptedSha256: fileDigest(result.file) });
-            changed = true;
-          }
-          summary.seedingBytes += plan.deferredBytes;
-          if (changed || !entry?.writtenAt) {
-            const index = writeMirrorIndex(set, walk, mirrorState, { nameKey, outDir, stamp, pass });
-            written.push({ name: path.basename(index), destination: set.destination, encryptedBytes: fs.statSync(index).size, encryptedSha256: fileDigest(index) });
-            state.sets[key] = { ...entry, writtenAt: new Date(now).toISOString(), lastName: path.basename(index) };
-          } else {
-            record.state = "unchanged";
-          }
-          saveMirrorState(statePath, mirrorState);
-          return;
         }
 
         const units = set.partitionBy && walk.partitions
@@ -433,9 +400,9 @@ async function realRun() {
             }
           }
           const result = set.kind === "sqlite"
-            ? await writeSqliteSnapshot(set, { home: MAC_HOME, outDir, stamp, pass, signal, timeoutMs: setTimeoutMs })
-            : await writeTarSnapshot(set, walk, { home: MAC_HOME, outDir, stamp, pass, signal, partition: unit.partition, files: unit.files, sqliteTimeoutMs: setTimeoutMs });
-          const check = await checkSnapshot(result.file, result.manifestFile, pass, { signal });
+            ? await writeSqliteSnapshot(set, { home: MAC_HOME, outDir, stamp, signal, timeoutMs: setTimeoutMs })
+            : await writeTarSnapshot(set, walk, { home: MAC_HOME, outDir, stamp, signal, partition: unit.partition, files: unit.files, sqliteTimeoutMs: setTimeoutMs });
+          const check = await checkSnapshot(result.file, result.manifestFile, { signal });
           if (!check.ok && !check.integrityOnly) {
             fs.rmSync(result.file, { force: true });
             fs.rmSync(result.manifestFile, { force: true });
@@ -444,7 +411,7 @@ async function realRun() {
           // A database that fails integrity_check is kept (it may be the only
           // copy) and still reported as failed below, as the church job does.
           written.push(writtenEntry(set, result));
-          used += result.encryptedBytes;
+          used += result.storedBytes;
           wroteAny = true;
           const unstable = {};
           for (const rel of [...(result.manifest.unstable ?? []), ...(result.manifest.torn ?? [])]) {
@@ -456,7 +423,7 @@ async function realRun() {
           const name = path.basename(result.file);
           state.sets[unit.key] = {
             ...unitEntry,
-            fingerprint: unit.fingerprint,
+            ...(result.ok ? { fingerprint: unit.fingerprint } : {}),
             writtenAt: new Date(now).toISOString(),
             lastName: name,
             files: unit.files.length,
@@ -485,31 +452,50 @@ async function realRun() {
   saveState(state);
 
   // ---------------------------------------------------------- offsite phase
+  // One absolute deadline for both destinations, lock wait included, so the
+  // shared church lock is never held past it (Section 5 review).
   beat(false, "offsite phase started");
   const lockWaitSeconds = Number(env.MAC_BACKUP_LOCK_WAIT_SECONDS ?? 3600);
+  const offsiteCap = Number(env.MAC_BACKUP_OFFSITE_TIMEOUT_MS ?? 60 * 60 * 1000);
   fs.mkdirSync(path.dirname(MAC_LOCK_FILE), { recursive: true, mode: 0o700 });
-  const offsiteTimeout = Number(env.MAC_BACKUP_OFFSITE_TIMEOUT_MS ?? 60 * 60 * 1000);
+  let budgetLeft = Math.max(0, budget - used);
   for (const dest of Object.values(DESTINATIONS)) {
-    const remaining = Math.max(5 * 60 * 1000, deadline - clock());
+    const remaining = Math.max(60_000, deadline - clock());
+    const timeoutMs = Math.min(remaining, offsiteCap + lockWaitSeconds * 1000);
+    const wait = Math.max(0, Math.min(lockWaitSeconds, Math.floor((timeoutMs - 60_000) / 1000)));
     const child = await runNodeChild({
       script: fileURLToPath(new URL("./mac-offsite.mjs", import.meta.url)),
-      args: ["--dest", dest.name, ...(DEEP_VERIFY ? ["--deep-verify"] : [])],
-      wrap: ["/usr/bin/lockf", "-s", "-k", "-t", String(lockWaitSeconds), MAC_LOCK_FILE],
-      timeoutMs: Math.min(offsiteTimeout + lockWaitSeconds * 1000, remaining + lockWaitSeconds * 1000),
+      args: ["--dest", dest.name, "--budget-bytes", String(budgetLeft), ...(DEEP_VERIFY ? ["--deep-verify"] : [])],
+      wrap: ["/usr/bin/lockf", "-s", "-k", "-t", String(wait), MAC_LOCK_FILE],
+      timeoutMs,
     });
-    const report = child.result ?? { name: dest.name, syncOk: false, errors: 1, errorCodes: ["child:NO_RESULT"], retiredMirrorNames: [] };
+    const report = child.result ?? { name: dest.name, syncOk: false, errors: 1, errorCodes: ["child:NO_RESULT"], mirror: [] };
     report.timedOut = child.timedOut;
     report.lockBusy = !child.timedOut && child.code === LOCK_BUSY_STATUS;
     if (report.timedOut) beat(false, `offsite phase timed out (${dest.name})`);
-    summary.destinations.push(report);
-    for (const set of SETS.filter((item) => item.kind === "mirror" && item.destination === dest.name)) {
-      const statePath = path.join(MAC_BACKUP_DIR, "mirror-state", `${set.name}.json`);
-      if (!report.retiredMirrorNames?.length || !fs.existsSync(statePath)) continue;
-      const mirrorState = loadMirrorState(statePath);
-      const retired = new Set(report.retiredMirrorNames);
-      mirrorState.superseded = mirrorState.superseded.filter((item) => !retired.has(item.name));
-      saveMirrorState(statePath, mirrorState);
+    budgetLeft = Math.max(0, budgetLeft - (report.mirrorBytes ?? 0));
+    summary.seedingBytes += report.seedingBytes ?? 0;
+    for (const mirror of report.mirror ?? []) {
+      const record = mirrorRecords.get(mirror.name);
+      if (!record) continue;
+      record.state = mirror.state === "fail" ? "fail" : mirror.copied || mirror.adopted ? "ok" : mirror.deferred ? "ok" : "unchanged";
+      if (mirror.code) record.code = mirror.code;
+      if (mirror.deferred) record.note = "seeding";
     }
+    const { mirror: _mirror, ...counts } = report;
+    summary.destinations.push(counts);
+  }
+  for (const record of mirrorRecords.values()) {
+    if (record.state === "offsite") {
+      // The child never reported this set (timed out or failed before it).
+      record.state = "fail";
+      record.code = "OFFSITE_NOT_RUN";
+    }
+    if (record.state === "fail") summary.setsFailed += 1;
+    else summary.setsOk += 1;
+    if (record.state === "unchanged") summary.setsUnchanged += 1;
+    const set = SETS.find((item) => item.name === record.name);
+    logRecord(set, record);
   }
 
   // A static or once set is frozen once its seed is verified and uploaded.
@@ -542,10 +528,10 @@ async function realRun() {
 
 function writtenEntry(set, result) {
   return {
-    name: path.basename(result.file),
     destination: set.destination,
-    encryptedBytes: result.encryptedBytes,
-    encryptedSha256: fileDigest(result.file),
+    kind: set.kind,
+    storedBytes: result.storedBytes,
+    sha256: fileDigest(result.file),
   };
 }
 
@@ -570,7 +556,7 @@ function status() {
   const states = receipt.sets.reduce((acc, item) => ({ ...acc, [item.state]: (acc[item.state] ?? 0) + 1 }), {});
   console.log(`Last run ${receipt.runId}: ${receipt.ok ? "ok" : `FAILED (${receipt.reasons.join(", ")})`}`);
   console.log(`  sets: ${Object.entries(states).map(([key, count]) => `${count} ${key}`).join(", ")}`);
-  console.log(`  written: ${receipt.written.length} encrypted files, ${formatBytes(receipt.written.reduce((sum, item) => sum + item.encryptedBytes, 0))}`);
+  console.log(`  written: ${receipt.written.length} files, ${formatBytes(receipt.written.reduce((sum, item) => sum + item.storedBytes, 0))}`);
   for (const dest of receipt.destinations) {
     console.log(`  ${dest.name}: ${dest.syncOk ? "synced" : "SYNC FAILED"} · ${dest.verified} verified · ${dest.awaitingUpload} awaiting upload · ${dest.reread} re-read · oldest read ${dest.oldestReadDays} days`);
   }

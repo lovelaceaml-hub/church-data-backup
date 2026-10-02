@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.anthony.mac-data-backup</string>
+
+  <!-- The Mac data backup (scripts/mac-backup.mjs): encrypted copies of the
+       data on this Mac that exists nowhere else. Separate from the 3:30 AM
+       church job, sharing its passphrase and lock. Node comes from nvm, as in
+       the church plist. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>NVM_BIN="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"; export PATH="$NVM_BIN:/usr/bin:/bin:/usr/sbin:/sbin"; exec node scripts/mac-backup.mjs</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/anthony/Projects/church-data-backup</string>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>30</integer>
+  </dict>
+
+  <key>Nice</key>
+  <integer>5</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/anthony/Library/Logs/mac-data-backup/backup.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/anthony/Library/Logs/mac-data-backup/backup.log</string>
+</dict>
+</plist>

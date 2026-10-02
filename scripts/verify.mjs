@@ -3,7 +3,7 @@
  * Prove a backup is real: decrypt it and count what is inside.
  *
  *   node scripts/verify.mjs                  # verify today's newest of each source
- *   node scripts/verify.mjs <file.json.enc>  # verify one specific file
+ *   node scripts/verify.mjs <file.json>      # verify one specific file (.json, .sqlite, or an older .enc)
  *   node scripts/verify.mjs --all            # verify every file present
  *
  * Read-only. Safe to run against anything, any time. This is the script that
@@ -12,11 +12,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { BACKUP_DIR, decryptFrom, passphrase } from "./lib.mjs";
+import { BACKUP_DIR, isChurchBackupName, readBackupFile } from "./lib.mjs";
 import { inspectSqliteBuffer } from "./sqlite.mjs";
 
 const args = process.argv.slice(2);
-const pass = passphrase();
 
 function pick() {
   const explicit = args.filter((a) => !a.startsWith("--"));
@@ -24,14 +23,14 @@ function pick() {
 
   const all = fs
     .readdirSync(BACKUP_DIR)
-    .filter((n) => n.endsWith(".json.enc") || n.endsWith(".sqlite.enc"))
+    .filter((n) => isChurchBackupName(n))
     .sort();
   if (args.includes("--all")) return all.map((n) => path.join(BACKUP_DIR, n));
 
   // Newest file per source.
   const newest = new Map();
   for (const name of all) {
-    const source = name.replace(/^(daily|weekly)-[^-]+-/, "").replace(/\.(json|sqlite)\.enc$/, "");
+    const source = name.replace(/^(daily|weekly)-[^-]+-/, "").replace(/\.(json|sqlite)(\.enc)?$/, "");
     newest.set(source, name); // sorted ascending, so the last write wins
   }
   return [...newest.values()].map((n) => path.join(BACKUP_DIR, n));
@@ -49,10 +48,10 @@ for (const file of files) {
   const label = path.basename(file);
   const size = (fs.statSync(file).size / 1024).toFixed(0);
 
-  if (file.endsWith(".sqlite.enc")) {
+  if (/\.sqlite(\.enc)?$/.test(file)) {
     let buffer;
     try {
-      buffer = decryptFrom(file, pass);
+      buffer = readBackupFile(file);
     } catch (e) {
       console.log(`\n${label}\n  UNREADABLE — ${e.message}`);
       bad += 1;
@@ -76,7 +75,7 @@ for (const file of files) {
 
   let snapshot;
   try {
-    snapshot = JSON.parse(decryptFrom(file, pass).toString("utf8"));
+    snapshot = JSON.parse(readBackupFile(file).toString("utf8"));
   } catch (e) {
     console.log(`\n${label}\n  UNREADABLE — ${e.message}`);
     bad += 1;
