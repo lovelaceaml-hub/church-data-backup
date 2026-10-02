@@ -26,7 +26,7 @@ back from Drive and checked before anything older is removed.
 October 2, 2026 (the older copies stay locked and still open with `npm run verify`).
 
 **Mac data backup: live since October 2, 2026.** The first real run (11:55 AM, under launchd)
-finished green with 23 of 23 sets; `npm run mac:verify` opened 48 copies with 0 failures, and one
+finished green with 23 of 23 sets; `npm run mac:verify -- --offsite 3` opened 48 copies (local and Drive) with 0 failures, and one
 restore rehearsal of every kind matched exactly ([details](docs/RESTORE-REHEARSAL.md)). It runs
 nightly at 4:30 AM; Watchman alerts after 30 hours of silence or any red night.
 

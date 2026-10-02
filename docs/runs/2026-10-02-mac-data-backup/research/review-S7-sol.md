@@ -1,0 +1,9 @@
+- **P1, offsite verification can report success with a missing Drive copy.** [mac-verify.mjs](/Users/anthony/Projects/church-data-backup/scripts/mac-verify.mjs:80) adds the newest snapshot’s Drive twin only if it exists. If that copy is missing, `--offsite 3` can verify the local copy and finish with zero failures. The [README](/Users/anthony/Projects/church-data-backup/README.md:29) also attributes the recorded 48 checks to the default command, although S7 records `--offsite 3`.
+
+- **P2, the Drive outage instructions overstate what stays on the Mac.** [USER-MANUAL.md](/Users/anthony/Projects/church-data-backup/docs/USER-MANUAL.md:78) says copies still complete on the Mac when Drive is unavailable. Snapshot sets stage locally, but mirror media sets copy directly to Drive and do not run after offsite sync fails.
+
+- **P2, the church rollback would break the installed Mac job.** [HANDOFF.md](/Users/anthony/Projects/church-data-backup/docs/HANDOFF.md:46) says to revert the repository to `90801c3` for the church job. That removes the Mac job’s scripts while its 04:30 launch agent remains installed.
+
+- **P2, the ignore rules can conceal future source files.** [.gitignore](/Users/anthony/Projects/church-data-backup/.gitignore:19) ignores every `.sqlite` and `.tar` file and every name beginning `mac-2` anywhere in the repository, including potential fixtures or source assets. The current plain backup names are covered.
+
+- **P3, documentation prints work source paths.** [PLAN-mac-data-backup.md](/Users/anthony/Projects/church-data-backup/docs/PLAN-mac-data-backup.md:114) lists work folder and file paths, and [AGENTS.md](/Users/anthony/Projects/church-data-backup/AGENTS.md:24) prints the old project path. I found no secret value in the reviewed docs.

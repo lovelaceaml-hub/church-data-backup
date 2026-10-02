@@ -78,8 +78,13 @@ export async function verify({ all = false, setName = null, offsite = 0, log = c
           // With --offsite, the Drive copy of the newest snapshot is opened too
           // (when a local copy exists, the listing above only holds that one).
           const driveTwin = path.join(dest.offsiteDir, newest.name);
-          if (offsite > 0 && !newest.offsite && fs.existsSync(driveTwin)) {
-            chosen.push({ ...newest, file: driveTwin, dir: dest.offsiteDir, offsite: true });
+          if (offsite > 0 && !newest.offsite) {
+            if (fs.existsSync(driveTwin)) chosen.push({ ...newest, file: driveTwin, dir: dest.offsiteDir, offsite: true });
+            else {
+              // A newest snapshot that never reached Drive is a failure, not a skip.
+              bad += 1;
+              log(`  !! ${dest.name.padEnd(8)} ${set.name.padEnd(24)} ${newest.parsed.stamp} (Drive) missing on Drive`);
+            }
           }
           const extra = group.filter((item) => item.offsite && item !== newest).slice(-offsite);
           chosen.push(...extra);

@@ -75,9 +75,9 @@ confirmation phrase, on purpose.
 
 ## If something goes wrong
 
-If Google Drive is signed out or unmounted, the copies still complete on the Mac, the Drive step
-is retried, the night is marked failed so Watchman tells you, and nothing local is deleted until
-Drive has caught up. If a Drive step ever hangs, it is stopped at its deadline (before 7:30 AM)
+If Google Drive is signed out or unmounted, the snapshot copies still complete on the Mac (pictures
+and videos wait, because they copy straight to Drive), the Drive step is retried, the night is
+marked failed so Watchman tells you, and nothing local is deleted until Drive has caught up. If a Drive step ever hangs, it is stopped at its deadline (before 7:30 AM)
 and reported, instead of blocking the next night.
 
 ```bash

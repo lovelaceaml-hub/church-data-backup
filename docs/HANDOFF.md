@@ -43,7 +43,8 @@ Settings (environment): `MAC_BACKUP_UPLOAD_BUDGET_MB` (4096), `MAC_BACKUP_MIN_FR
 ### Rollback
 
 - Mac job: `launchctl bootout gui/$(id -u)/com.anthony.mac-data-backup`, then remove `~/Library/LaunchAgents/com.anthony.mac-data-backup.plist`. The church job is unaffected. Copies already on Drive stay; removing them needs Anthony's approval.
-- Church job: revert to commit 90801c3 for the pre-2026-10-02 behaviour (encrypted output); `bash scripts/install.sh` is not needed (the plist is unchanged).
+- Everything back to before this plan: roll back the Mac job first (above), then return the project to commit 90801c3. Never do that while the Mac LaunchAgent is still installed, because its scripts would disappear under it.
+- Only the church job's switch to plain files: have an agent revert the church parts of commit e38d746 (scripts/backup.mjs, verify.mjs, restore.mjs, receipt.mjs and the matching lib.mjs helpers) and run `npm test`. `bash scripts/install.sh` is not needed (the plist is unchanged).
 
 ### Still open
 
