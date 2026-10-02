@@ -25,8 +25,10 @@ back from Drive and checked before anything older is removed.
 **Church backup: live since July 2026**, six sources, verified nightly. Plain copies since
 October 2, 2026 (the older copies stay locked and still open with `npm run verify`).
 
-**Mac data backup: built and tested on October 2, 2026; go-live status in
-[docs/HANDOFF.md](docs/HANDOFF.md).**
+**Mac data backup: live since October 2, 2026.** The first real run (11:55 AM, under launchd)
+finished green with 23 of 23 sets; `npm run mac:verify` opened 48 copies with 0 failures, and one
+restore rehearsal of every kind matched exactly ([details](docs/RESTORE-REHEARSAL.md)). It runs
+nightly at 4:30 AM; Watchman alerts after 30 hours of silence or any red night.
 
 | Church database | Backed up |
 |---|---|

@@ -1,8 +1,57 @@
 # Church Data Backup handoff
 
-## Current state
+## Current state (2026-10-02)
 
-**Next work (planned 2026-10-02, not started):** a second nightly job in this project that backs up the Mac's local-only data to Google Drive, with work data going only to Work/OptimuMedicine. Plan, critique findings and Build log: [PLAN-mac-data-backup.md](PLAN-mac-data-backup.md). The church job below is unchanged until that plan's sections run.
+Two nightly LaunchAgents run from `/Users/anthony/Projects/church-data-backup` (branch `main`):
+
+| Job | When | Script | Writes |
+|---|---|---|---|
+| `com.anthony.church-data-backup` | 3:30 AM | `scripts/backup.mjs` | `~/Backups/church-data/` and Drive `Automation/Backups/church-data` |
+| `com.anthony.mac-data-backup` | 4:30 AM | `scripts/mac-backup.mjs` (Drive work in `scripts/mac-offsite.mjs`) | `~/Backups/mac-data/{personal,work}/` staging, Drive `Automation/Backups/mac-data` and `Work/OptimuMedicine/Backups/mac-work-data` |
+
+**No encryption, by Anthony's decision of 2026-10-02.** Both jobs write plain files from that date. The church `.enc` files made earlier stay as they are; `npm run verify` and `scripts/restore.mjs` open them with the Keychain item `church-backup-passphrase`, which must never be generated or overwritten (`passphrase()` refuses unless `CHURCH_BACKUP_ALLOW_NEW_PASSPHRASE=1` and no backup exists anywhere).
+
+The Mac job went live on 2026-10-02: first run under launchd 23 of 23 sets green, `mac:verify -- --offsite 3` 48 verified 0 failed, one restore rehearsal per kind matched exactly (docs/RESTORE-REHEARSAL.md). Plan, critique findings, reviews and Build log: [PLAN-mac-data-backup.md](PLAN-mac-data-backup.md); run record: `docs/runs/2026-10-02-mac-data-backup/`.
+
+Changes to the church job that shipped with it: the Drive sync runs in a killable child process (`scripts/offsite-child.mjs`); the lock wait is bounded (`CHURCH_BACKUP_LOCK_WAIT_SECONDS`, default 2 hours, then a red "backup lock busy" heartbeat); `passphrase()` never generates once backups exist; plain `.json` and `.sqlite` output; rotation keeps 14 + 8 across plain and older `.enc` copies together. The LV Zion receipt wire format is unchanged.
+
+### Mac job in one page
+
+- Catalog: `scripts/mac-sets.mjs` (every set has a destination and a sensitivity; work and mixed sets go only to Work/OptimuMedicine). Answer-gated and off until Section 9: `mlw-renders` (Q4), `ai-chat-history` (Q2), `personal-plaud-db` (Q6).
+- Snapshots (`scripts/mac-snapshot.mjs`): tar (Node-written pax stream with re-reads of files that change mid-read), sqlite (`VACUUM INTO`), git (monthly full-history anchor, nightly bundles built on it; restore needs neither GitHub nor the live repo). Names `mac-<UTC ms stamp>-<set>[.m<month>].<ext>` plus `.manifest.json`.
+- Mirror sets (`scripts/mac-mirror.mjs`): media copied to Drive as ordinary files under `<destination>/<set>/<path>` (leading dot becomes `%2E`, `%` becomes `%25`).
+- Retention: nightly 14 daily + 8 weekly, weekly 8, month partitions 2, static seeds and the last three git anchors pinned. Pruning needs every newer copy and its manifest proven (ledger row from a genuine read that still matches Drive, uploaded per File Provider) and re-hashes the newest copy and manifest. It stops when `state.json` is damaged or lost (`pruneBlocked`, red until recovered) or the clock reads earlier than a previous run.
+- Red heartbeat when: a set fails; a destination sync fails or times out; the lock is busy; a file is not uploaded 48 hours after its copy; a Drive re-read mismatches or finds a file missing; any copy unread for 120 days; weekly work skipped for disk 3 nights running; a file changes during every read 3 nights running; a tar set shrinks over 30 percent (pruning then pauses 30 days); free space under 12 GB. Seeding alone stays green.
+- Known and tolerated: 4 folders inside `NEW OPTIMUMEDICINE` are dataless cloud placeholders nothing can open (`placeholderAllowance: 4` on `om-workspace`; a fifth fails the set).
+
+### Commands
+
+```bash
+cd /Users/anthony/Projects/church-data-backup
+npm test && npm run test:receipt
+npm run backup:dry      # church, read-only
+npm run mac:dry         # Mac, read-only (run outside any sandbox that blocks SQLite -shm files)
+npm run mac:status      # last Mac heartbeat and receipt
+npm run mac:verify -- --offsite 3
+npm run mac:restore -- --rehearse <snapshot>           # rehearsal folder only
+npm run mac:restore -- --clean-rehearsal
+launchctl kickstart -k gui/$(id -u)/com.anthony.mac-data-backup
+```
+
+Settings (environment): `MAC_BACKUP_UPLOAD_BUDGET_MB` (4096), `MAC_BACKUP_MIN_FREE_GB` (25), `MAC_BACKUP_HARD_FLOOR_GB` (12), `MAC_BACKUP_SET_TIMEOUT_MS` (30 min), `MAC_BACKUP_OFFSITE_TIMEOUT_MS` (60 min), `MAC_BACKUP_LOCK_WAIT_SECONDS` (3600), `MAC_BACKUP_DEADLINE` (07:30 local), `MAC_BACKUP_VERIFY_SLICE` (12), `MAC_BACKUP_REVERIFY_MAX_BYTES` (2 GiB), `MAC_BACKUP_DEEP_MAX_GB` (100), `MAC_BACKUP_ENABLE` (answer gates for one run). Paths for tests: `MAC_BACKUP_DIR`, `MAC_BACKUP_HOME`, `MAC_BACKUP_OFFSITE_ROOT`, `MAC_BACKUP_PERSONAL_OFFSITE`, `MAC_BACKUP_WORK_OFFSITE`, `MAC_BACKUP_HEARTBEAT`, `MAC_BACKUP_LOCK_FILE`. `MAC_BACKUP_TEST_*` hooks work only with a synthetic `MAC_BACKUP_HOME`.
+
+### Rollback
+
+- Mac job: `launchctl bootout gui/$(id -u)/com.anthony.mac-data-backup`, then remove `~/Library/LaunchAgents/com.anthony.mac-data-backup.plist`. The church job is unaffected. Copies already on Drive stay; removing them needs Anthony's approval.
+- Church job: revert to commit 90801c3 for the pre-2026-10-02 behaviour (encrypted output); `bash scripts/install.sh` is not needed (the plist is unchanged).
+
+### Still open
+
+- Plan Section 7 step 9 (next morning: church heartbeat 6 of 6 with receipt delivered, Mac heartbeat ok, Watchman and fleet green) and Sections 9 and 10 (answer-gated sets after two green nights; completion gate after 7 nights). See the plan's Build log for the resume dates.
+
+## History
+
+### 2026-09 church job notes
 
 `com.anthony.church-data-backup` runs every night at 3:30 AM. It creates encrypted local backups, promotes Sundays to weekly copies, and synchronizes every retained `.enc` file to the configured Google Drive folder.
 

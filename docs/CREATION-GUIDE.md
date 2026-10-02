@@ -96,3 +96,30 @@ Two deliberate differences, both fixes:
   historical schema/table pairs need the stable digest suffix in
   `rehearsalTableName()`; otherwise Postgres can silently truncate two distinct
   source names to the same temporary table.
+
+## October 2026: the Mac data job, and no more encryption
+
+On October 2, 2026 a second job was added to this project: `scripts/mac-backup.mjs`
+(`com.anthony.mac-data-backup`, 4:30 AM) backs up the data on this Mac that exists nowhere
+else. It is a separate job, not part of `backup.mjs`, so a Mac-data failure can never turn the
+church heartbeat red or block the LV Zion receipt; the two share the lock file and the offsite
+verification code. The plan, an adversarial critique (2 blockers, 9 majors, 11 minors, all
+accepted), six rounds of independent review and the Build log are in
+[PLAN-mac-data-backup.md](PLAN-mac-data-backup.md).
+
+Decisions worth remembering:
+
+- **No encryption.** Asked whether the passphrase was saved anywhere off the Mac, Anthony asked
+  why there was a passphrase at all, then chose plain copies for everything, the church backup
+  included. His Google sign-in is now what protects the copies. The older encrypted church
+  copies still open with the Keychain key.
+- **Work data stays in the Work folder** because the storage policy says so, independent of
+  encryption. A counts-only scan of every personal set (text, SQLite rows, git history) moved
+  seventeen sources to the Work destination that a folder-name rule would have missed.
+- **macOS `tar` was not trusted with files that change while being read** (measured: it zero-pads
+  a shrinking file and truncates a growing one, silently). The archive stream is written by the
+  job itself and re-reads any file that changed.
+- **Uploaded means File Provider says uploaded**, not that a Drive item-id attribute exists
+  (36 of 405 uploaded church files lacked it).
+- **Git restores need neither GitHub nor the Mac:** a monthly full-history anchor plus nightly
+  bundles built on it.

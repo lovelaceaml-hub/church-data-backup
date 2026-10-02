@@ -2,55 +2,37 @@
 
 Plan ID: 2026-10-02-mac-data-backup
 Plan file: /Users/anthony/Projects/church-data-backup/docs/PLAN-mac-data-backup.md
-Runner: pending
+Runner: full project (one chat)
 Started: 2026-10-02T16:32Z
-Coordinator: pending
+Coordinator: Claude Opus 5.5 · high
 
 ## Baselines
 
 | Repo | Path | Branch | Baseline HEAD |
 |---|---|---|---|
-| pending | pending | pending | pending |
+| church-data-backup | /Users/anthony/Projects/church-data-backup | main | 90801c3 |
+| watchman | /Users/anthony/Projects/watchman | main | 9fdbaf2 |
+| claude-config | /Users/anthony/.claude | main | 0cbc625 |
+| claude-skills | /Users/anthony/.claude/skills | main | 803b824 |
+| projects-index | /Users/anthony/Projects | main | f4c904c |
 
 ## Lanes
 
 | Lane | Title | State | Model | Worktree | Review | Depends on |
 |---|---|---|---|---|---|---|
-| L0 | Adversarial plan critique | planned | pending | pending | pending | pending |
-| S1 | Shared streaming, retention and verification plumbing | planned | pending | pending | pending | pending |
-| S2 | Set catalog, source walker, secret and routing guards, dry run | planned | pending | pending | pending | pending |
-| S3 | Snapshot writers (tar, sqlite, git) and manifests | planned | pending | pending | pending | pending |
-| S4 | Mirror writer | planned | pending | pending | pending | pending |
-| S5 | Nightly runner, offsite child process, retention and heartbeat | planned | pending | pending | pending | pending |
-| S6 | Verify and restore tools | planned | pending | pending | pending | pending |
-| S7 | Go live | planned | pending | pending | pending | pending |
-| S8 | Docs and links | planned | pending | pending | pending | pending |
-| S9 | Answer-dependent sets | planned | pending | pending | pending | pending |
-| S10 | Completion gate (after 7 nights) | planned | pending | pending | pending | pending |
-| L0 | 10-02) | planned | pending | pending | pending | pending |
+| L0 | Adversarial plan critique | done (planning chat) | Opus 5.5 · high | none | none | none |
+| S1 | Shared streaming, retention and verification plumbing | done | Opus 5.5 · high | worktree-mac-data-backup | gpt-6-sol, 2 rounds | none |
+| S2 | Set catalog, source walker, secret and routing guards, dry run | done | Opus 5.5 · high | worktree-mac-data-backup | gpt-6-sol, 2 rounds | S1 |
+| S3 | Snapshot writers (tar, sqlite, git) and manifests | done | Opus 5.5 · high | worktree-mac-data-backup | gpt-6-sol, 2 rounds | S1, S2 |
+| S4 | Mirror writer | done (redesigned plain) | Opus 5.5 · high | worktree-mac-data-backup | gpt-6-sol | S1, S2 |
+| S5 | Nightly runner, offsite child process, retention and heartbeat | done | Opus 5.5 · high | worktree-mac-data-backup | gpt-6-sol, 2 rounds | S3, S4 |
+| S6 | Verify and restore tools | done | Opus 5.5 · high | worktree-mac-data-backup | controller | S5 |
+| S7 | Go live | waiting (next-morning checks 2026-10-03) | Opus 5.5 · high | main | controller | S6 |
+| S8 | Docs and links | done | Opus 5.5 · high | main | controller | S7 |
+| S9 | Answer-dependent sets | waiting (two green nights, from 2026-10-04) | pending | pending | pending | S8 |
+| S10 | Completion gate (after 7 nights) | waiting (from 2026-10-09) | pending | pending | pending | S7 to S9 |
 
 ## Folders
 
-- lanes/: one file per lane (work order, result, review). Front matter fields: lane, title, state, model, runner, worktree, review, depends_on, updated.
-- research/: attacker output and critique briefs.
-- decisions/: decisions log and integration rulings.
-- logs/: coordinator events, one file per event.
-- board/: rule diagram page and generated lane board.
-
-## Artifacts
-
-- Rule diagram: pending
-- Lane board: pending
-
-<!-- lane: L0 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S1 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S2 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S3 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S4 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S5 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S6 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S7 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S8 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S9 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: S10 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
-<!-- lane: L0 state: planned model: pending worktree: pending review: pending updated: 2026-10-02T16:32Z -->
+- lanes/: one file per lane (work order, result, review).
+- research/: review briefs and independent review outputs.
