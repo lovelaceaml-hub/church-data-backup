@@ -47,7 +47,7 @@ export const JOB = "church-data-backup";
 export const KEEP_DAILY = 14;
 export const KEEP_WEEKLY = 8;
 
-export function makeLedgerRow({ name, size, sha256, mtime, mtimeMs, verifiedAt, sourceMtimeMs }) {
+export function makeLedgerRow({ name, size, sha256, mtime, mtimeMs, verifiedAt, sourceMtimeMs, sourceStamp }) {
   const row = {
     name,
     size: Number(size),
@@ -59,6 +59,7 @@ export function makeLedgerRow({ name, size, sha256, mtime, mtimeMs, verifiedAt, 
   // Only the Mac data job records this (syncOffsiteOnce sourceCheck), so the
   // church ledger's row shape is unchanged.
   if (sourceMtimeMs !== undefined) row.sourceMtimeMs = Number(sourceMtimeMs);
+  if (sourceStamp !== undefined) row.sourceStamp = String(sourceStamp);
   row.fileName = row.name;
   row.SHA256 = row.sha256;
   row.verified_at = row.verifiedAt;
@@ -85,6 +86,7 @@ export function loadLedger(ledgerPath = OFFSITE_LEDGER) {
             mtimeMs: row.mtimeMs,
             verifiedAt: row.verifiedAt ?? row.verified_at,
             sourceMtimeMs: row.sourceMtimeMs,
+            sourceStamp: row.sourceStamp,
           });
         }
       }
@@ -101,6 +103,7 @@ export function loadLedger(ledgerPath = OFFSITE_LEDGER) {
             mtimeMs: row.mtimeMs,
             verifiedAt: row.verifiedAt ?? row.verified_at,
             sourceMtimeMs: row.sourceMtimeMs,
+            sourceStamp: row.sourceStamp,
           });
         }
       }
@@ -260,12 +263,30 @@ export function requirePassphrase({ env = process.env, exec = execFileSync } = {
   throw passphraseUnavailable();
 }
 
+/**
+ * True when `dir` holds any .enc file. Fails closed: only a folder that is
+ * genuinely absent counts as "no backups"; a folder that exists but cannot be
+ * read counts as "backups may exist".
+ */
 function holdsEncryptedFiles(dir) {
   try {
     return fs.readdirSync(dir).some((name) => name.endsWith(".enc"));
-  } catch {
-    return false;
+  } catch (error) {
+    return error?.code !== "ENOENT";
   }
+}
+
+/** Every place an encrypted file made with this passphrase may live. */
+function anyEncryptedBackups() {
+  const macDir = process.env.MAC_BACKUP_DIR ?? path.join(HOME, "Backups", "mac-data");
+  return [
+    BACKUP_DIR,
+    OFFSITE_DIR,
+    path.join(macDir, "personal"),
+    path.join(macDir, "work"),
+    path.join(OFFSITE_ROOT, "Automation", "Backups", "mac-data"),
+    path.join(OFFSITE_ROOT, "Work", "OptimuMedicine", "Backups", "mac-work-data"),
+  ].some(holdsEncryptedFiles);
 }
 
 /**
@@ -273,14 +294,16 @@ function holdsEncryptedFiles(dir) {
  * run, because a backup nobody can decrypt is not a backup — and a passphrase
  * we invent per-run would make every previous file unreadable.
  *
- * Generation is first-run only. Once any encrypted backup exists here or on
- * Drive, an empty Keychain read is a failure (PASSPHRASE_UNAVAILABLE), never a
- * reason to invent a replacement key.
+ * Generation is an explicit first-run step only: it needs
+ * CHURCH_BACKUP_ALLOW_NEW_PASSPHRASE=1 AND no encrypted backup anywhere this
+ * passphrase is used (church and Mac folders, local and Drive; an unreadable
+ * folder counts as "backups may exist"). Otherwise an empty Keychain read is a
+ * failure (PASSPHRASE_UNAVAILABLE), never a reason to invent a replacement.
  */
 export function passphrase({
   env = process.env,
   exec = execFileSync,
-  backupsExist = () => holdsEncryptedFiles(BACKUP_DIR) || holdsEncryptedFiles(OFFSITE_DIR),
+  backupsExist = anyEncryptedBackups,
 } = {}) {
   const fromEnv = env.BACKUP_PASSPHRASE?.trim();
   if (fromEnv) return fromEnv;
@@ -288,7 +311,7 @@ export function passphrase({
   const existing = keychain(PASSPHRASE_SERVICE, exec);
   if (existing) return existing;
 
-  if (backupsExist()) throw passphraseUnavailable();
+  if (env.CHURCH_BACKUP_ALLOW_NEW_PASSPHRASE !== "1" || backupsExist()) throw passphraseUnavailable();
 
   const generated = exec("/usr/bin/openssl", ["rand", "-base64", "32"], {
     encoding: "utf8",
@@ -542,9 +565,11 @@ export function syncOffsiteOnce({
   copyFile = fs.copyFileSync,
   readFile = fs.readFileSync,
   statFile = fs.statSync,
-  // Mac data job only: remember the local file's mtime in each ledger row and
-  // re-copy when it changes, so a rewritten local file can never be treated as
-  // verified on the strength of an equal size and an old row.
+  // Mac data job only: remember the local file's identity (size, mtime, ctime,
+  // inode) in each ledger row and re-copy when any of it changes, so a
+  // rewritten local file can never be treated as verified on the strength of
+  // an equal size and an old row. ctime and inode cannot be set back by a
+  // tool that restores mtime, and an atomic rename always changes the inode.
   sourceCheck = false,
 } = {}) {
   if (!fs.existsSync(offsiteRoot)) {
@@ -597,7 +622,12 @@ export function syncOffsiteOnce({
   const ledger = ledgerCorrupt ? {} : initialLedger;
   const newLedgerRows = {};
 
-  const sourceMark = (source) => (sourceCheck ? { sourceMtimeMs: statFile(source).mtimeMs } : {});
+  const stampOf = (stat) => `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}`;
+  const sourceMark = (source) => {
+    if (!sourceCheck) return {};
+    const stat = statFile(source);
+    return { sourceMtimeMs: stat.mtimeMs, sourceStamp: stampOf(stat) };
+  };
 
   const persistRow = (row) => {
     newLedgerRows[row.name] = row;
@@ -625,7 +655,7 @@ export function syncOffsiteOnce({
       continue;
     }
 
-    if (sourceCheck && ledgerRow && Number(ledgerRow.sourceMtimeMs) !== Number(sourceStat.mtimeMs)) {
+    if (sourceCheck && ledgerRow && ledgerRow.sourceStamp !== stampOf(sourceStat)) {
       needCopy.push({ name, source, target, reason: "source_changed" });
       continue;
     }
@@ -1108,8 +1138,12 @@ export function selectRetention(entries, { daily = KEEP_DAILY, weekly = KEEP_WEE
 /**
  * Delete superseded snapshots from Drive. A file is removed only when:
  *   - ownsName(name) accepts it (never a church file, never an unknown name);
+ *   - every name in its group has the same groupKey (one set or partition),
+ *     so a grouping mistake can never let one set's copy retire another's;
  *   - at least one newer file is kept in the same group, and EVERY newer kept
- *     file has a ledger row from a genuine read AND isUploaded(name) is true.
+ *     file is proven: a ledger row from a genuine read whose size and mtime
+ *     still match the file on Drive now (so a copy that changed after its
+ *     read proves nothing), AND isUploaded(name) is true.
  * Deleting through the mount moves the file to Drive's trash (30 days).
  * The deleted file's ledger row is removed in the same step.
  *
@@ -1119,14 +1153,30 @@ export function pruneOffsite({
   offsiteDir,
   ledgerPath,
   ownsName,
+  groupKey,
   groups,
   isUploaded,
+  statFile = fs.statSync,
   remove = (file) => fs.rmSync(file, { force: true }),
 }) {
   const { ledger, corrupt } = loadLedger(ledgerPath);
   const deleted = [];
   const held = [];
   if (corrupt) return { deleted, held: [{ name: "*", reason: "ledger_unreadable" }] };
+  if (typeof groupKey !== "function") throw new Error("pruneOffsite needs a groupKey function");
+
+  const proven = (name) => {
+    const row = ledger[name];
+    if (!row || typeof row.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(row.sha256)) return "newer_not_verified";
+    let stat;
+    try {
+      stat = statFile(path.join(offsiteDir, name));
+    } catch {
+      return "newer_missing_on_drive";
+    }
+    if (!isLedgerRowValid({ row, targetStat: stat, sourceStat: stat, maxAgeMs: Infinity })) return "newer_changed_since_read";
+    return uploaded(name) ? null : "newer_not_uploaded";
+  };
 
   const uploadCache = new Map();
   const uploaded = (name) => {
@@ -1143,6 +1193,11 @@ export function pruneOffsite({
   };
 
   for (const group of groups) {
+    const keys = new Set([...group.keep, ...group.drop].map((entry) => groupKey(entry.name)));
+    if (keys.size !== 1 || keys.has(undefined) || keys.has(null) || keys.has("")) {
+      for (const doomed of group.drop) held.push({ name: doomed.name, reason: "mixed_group" });
+      continue;
+    }
     for (const doomed of group.drop) {
       if (!ownsName(doomed.name)) {
         held.push({ name: doomed.name, reason: "not_owned" });
@@ -1153,9 +1208,9 @@ export function pruneOffsite({
         held.push({ name: doomed.name, reason: "no_newer_copy" });
         continue;
       }
-      const unproven = newer.find((entry) => !ledger[entry.name] || !uploaded(entry.name));
-      if (unproven) {
-        held.push({ name: doomed.name, reason: ledger[unproven.name] ? "newer_not_uploaded" : "newer_not_verified" });
+      const reason = newer.map((entry) => proven(entry.name)).find(Boolean);
+      if (reason) {
+        held.push({ name: doomed.name, reason });
         continue;
       }
       const target = path.join(offsiteDir, doomed.name);
@@ -1178,11 +1233,14 @@ export function pruneOffsite({
  * be larger than maxBytes on its own (Lane 0 finding 15), so a big file is
  * never starved forever.
  *
- * `evict` (optional) drops the File Provider's cached copy first so the read
- * genuinely comes from Google, not from the local cache.
+ * `evict` drops the File Provider's cached copy first and must return true,
+ * so the read genuinely comes from Google, not from the local cache. A read
+ * that was not preceded by a confirmed eviction still checks the bytes (a
+ * mismatch is still reported) but never refreshes the row: it is counted in
+ * `cacheReads` and the file stays due.
  *
- * A match refreshes the row's verifiedAt (it was a genuine read). A mismatch
- * is reported and the row is left exactly as it was.
+ * A match after a confirmed eviction refreshes the row's verifiedAt (it was a
+ * genuine cloud read). A mismatch is reported and the row is left as it was.
  */
 export function reverifyOffsiteOnly({
   offsiteDir,
@@ -1201,7 +1259,7 @@ export function reverifyOffsiteOnly({
   evict,
 }) {
   const { ledger, corrupt } = loadLedger(ledgerPath);
-  const result = { read: 0, bytes: 0, mismatches: [], failures: [], missing: [], due: 0, oldestDays: 0 };
+  const result = { read: 0, bytes: 0, cacheReads: 0, mismatches: [], failures: [], missing: [], due: 0, oldestDays: 0 };
   if (corrupt) {
     result.failures.push({ name: "*", code: "LEDGER_UNREADABLE" });
     return result;
@@ -1227,10 +1285,11 @@ export function reverifyOffsiteOnly({
       result.missing.push(row.name);
       continue;
     }
+    let evicted = false;
     try {
-      evict?.(target);
+      evicted = evict?.(target) === true;
     } catch {
-      // Eviction is best effort; the read below still happens.
+      evicted = false;
     }
     let lastError;
     for (let attempt = 1; attempt <= tries; attempt += 1) {
@@ -1241,6 +1300,8 @@ export function reverifyOffsiteOnly({
         result.bytes += size;
         if (size !== row.size || digest !== row.sha256) {
           result.mismatches.push(row.name);
+        } else if (!evicted) {
+          result.cacheReads += 1;
         } else {
           const targetStat = statFile(target);
           saveLedgerAtomic(ledgerPath, {

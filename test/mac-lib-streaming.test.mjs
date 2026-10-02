@@ -233,10 +233,36 @@ test("church passphrase() refuses to generate a new key once encrypted backups e
   );
   assert.ok(missing.calls.every((call) => !call.includes("add-generic-password")));
 
-  // First run on a Mac with no backups at all still sets the key up (spy only).
+  // With no backups anywhere, generation still needs the explicit first-run flag.
+  const noFlag = execSpy(undefined);
+  assert.throws(
+    () => passphrase({ env: {}, exec: noFlag.exec, backupsExist: () => false }),
+    (error) => error.code === "PASSPHRASE_UNAVAILABLE"
+  );
+  assert.ok(noFlag.calls.every((call) => !call.includes("add-generic-password")));
+
+  // The explicit first-run bootstrap on an empty Mac (spy only, no real Keychain).
   const firstRun = execSpy(undefined);
-  assert.equal(passphrase({ env: {}, exec: firstRun.exec, backupsExist: () => false }), "generated-value");
+  assert.equal(
+    passphrase({ env: { CHURCH_BACKUP_ALLOW_NEW_PASSPHRASE: "1" }, exec: firstRun.exec, backupsExist: () => false }),
+    "generated-value"
+  );
   assert.ok(firstRun.calls.some((call) => call.includes("add-generic-password")));
+
+  // The default check fails closed: an unreadable backup folder counts as "backups may exist".
+  const locked = path.join(TEST_ROOT, "local");
+  fs.mkdirSync(locked, { recursive: true });
+  fs.chmodSync(locked, 0o000);
+  try {
+    const spy = execSpy(undefined);
+    assert.throws(
+      () => passphrase({ env: { CHURCH_BACKUP_ALLOW_NEW_PASSPHRASE: "1" }, exec: spy.exec }),
+      (error) => error.code === "PASSPHRASE_UNAVAILABLE"
+    );
+    assert.ok(spy.calls.every((call) => !call.includes("add-generic-password")));
+  } finally {
+    fs.chmodSync(locked, 0o700);
+  }
 });
 
 function holdLock(lockFile) {

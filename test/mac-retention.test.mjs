@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -78,23 +79,37 @@ function pruneFixture() {
   return { root, offsiteDir, ledgerPath };
 }
 
+// Writes each file to the fake Drive and, unless told otherwise, a ledger row
+// exactly as a genuine read would: real size, real SHA-256, real mtime.
 function put(f, names, { ledger = true } = {}) {
   const rows = {};
   for (const name of names) {
-    fs.writeFileSync(path.join(f.offsiteDir, name), name);
-    if (ledger) rows[name] = makeLedgerRow({ name, size: name.length, sha256: "x", mtime: new Date(), verifiedAt: new Date() });
+    const target = path.join(f.offsiteDir, name);
+    fs.writeFileSync(target, name);
+    const stat = fs.statSync(target);
+    if (ledger) {
+      rows[name] = makeLedgerRow({
+        name,
+        size: stat.size,
+        sha256: crypto.createHash("sha256").update(name).digest("hex"),
+        mtime: stat.mtime,
+        mtimeMs: stat.mtimeMs,
+        verifiedAt: new Date(),
+      });
+    }
   }
   if (ledger) saveLedgerAtomic(f.ledgerPath, rows);
 }
 
 const owns = (name) => /^daily-\d{8}T\d{4}Z-[a-z-]+\.tar\.gz\.enc$/.test(name);
+const groupKey = (name) => name.replace(/^daily-\d{8}T\d{4}Z-/, "");
 
 test("pruneOffsite deletes only owned, superseded files whose newer copies are verified and uploaded", () => {
   const f = pruneFixture();
   const entries = nightly(5);
   put(f, entries.map((entry) => entry.name));
   const group = selectRetention(entries, { latest: 2 });
-  const result = pruneOffsite({ ...f, ownsName: owns, groups: [group], isUploaded: () => true });
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [group], isUploaded: () => true });
   assert.deepEqual(result.deleted.sort(), entries.slice(0, 3).map((entry) => entry.name).sort());
   assert.deepEqual(fs.readdirSync(f.offsiteDir).sort(), entries.slice(3).map((entry) => entry.name).sort());
   const { ledger } = loadLedger(f.ledgerPath);
@@ -106,7 +121,7 @@ test("pruneOffsite keeps everything while a newer copy lacks a ledger row", () =
   const entries = nightly(4);
   put(f, entries.slice(0, 3).map((entry) => entry.name));
   put(f, [entries[3].name], { ledger: false });
-  const result = pruneOffsite({ ...f, ownsName: owns, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
   assert.deepEqual(result.deleted, []);
   assert.ok(result.held.every((item) => item.reason === "newer_not_verified"));
   assert.equal(fs.readdirSync(f.offsiteDir).length, 4);
@@ -120,6 +135,7 @@ test("pruneOffsite keeps everything while a newer copy is not uploaded yet", () 
   const result = pruneOffsite({
     ...f,
     ownsName: owns,
+    groupKey,
     groups: [selectRetention(entries, { latest: 1 })],
     isUploaded: (name) => name !== newest,
   });
@@ -137,7 +153,8 @@ test("pruneOffsite never deletes church files or unknown names, even when told t
     keep: mine,
     drop: [...church, stranger].map((name) => ({ name, date: "2026-01-01T00:00:00Z" })),
   };
-  const result = pruneOffsite({ ...f, ownsName: owns, groups: [group], isUploaded: () => true });
+  // groupKey lumps everything together, as a buggy caller might: ownsName must still refuse.
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey: () => "same", groups: [group], isUploaded: () => true });
   assert.deepEqual(result.deleted, []);
   assert.equal(result.held.filter((item) => item.reason === "not_owned").length, 3);
   assert.equal(fs.readdirSync(f.offsiteDir).length, 4);
@@ -148,7 +165,42 @@ test("pruneOffsite does nothing when the ledger is unreadable", () => {
   const entries = nightly(3);
   put(f, entries.map((entry) => entry.name));
   fs.writeFileSync(f.ledgerPath, "{ not json");
-  const result = pruneOffsite({ ...f, ownsName: owns, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
   assert.deepEqual(result.deleted, []);
+  assert.equal(fs.readdirSync(f.offsiteDir).length, 3);
+});
+
+test("pruneOffsite refuses when a newer copy's ledger row is not a real digest", () => {
+  const f = pruneFixture();
+  const entries = nightly(3);
+  put(f, entries.map((entry) => entry.name));
+  const newest = entries[2].name;
+  const rows = loadLedger(f.ledgerPath).ledger;
+  saveLedgerAtomic(f.ledgerPath, { [newest]: makeLedgerRow({ ...rows[newest], sha256: "x" }) });
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
+  assert.deepEqual(result.deleted, []);
+  assert.ok(result.held.every((item) => item.reason === "newer_not_verified"));
+});
+
+test("pruneOffsite refuses when the newer Drive copy changed after its genuine read", () => {
+  const f = pruneFixture();
+  const entries = nightly(3);
+  put(f, entries.map((entry) => entry.name));
+  const newest = path.join(f.offsiteDir, entries[2].name);
+  fs.writeFileSync(newest, "different bytes now");
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [selectRetention(entries, { latest: 1 })], isUploaded: () => true });
+  assert.deepEqual(result.deleted, []);
+  assert.ok(result.held.every((item) => item.reason === "newer_changed_since_read"));
+});
+
+test("pruneOffsite refuses a group that mixes two sets, even if every copy is proven", () => {
+  const f = pruneFixture();
+  const appState = nightly(2, { set: "app-state" });
+  const other = nightly(3, { set: "small-files" }).slice(2);
+  put(f, [...appState, ...other].map((entry) => entry.name));
+  const mixed = { keep: other, drop: appState };
+  const result = pruneOffsite({ ...f, ownsName: owns, groupKey, groups: [mixed], isUploaded: () => true });
+  assert.deepEqual(result.deleted, []);
+  assert.ok(result.held.every((item) => item.reason === "mixed_group"));
   assert.equal(fs.readdirSync(f.offsiteDir).length, 3);
 });

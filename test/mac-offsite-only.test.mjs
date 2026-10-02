@@ -56,7 +56,7 @@ test("reverifyOffsiteOnly reads Drive-only files oldest first and honors the fil
     ownsName: owns,
     maxFiles: 2,
     now: NOW,
-    evict: (target) => order.push(path.basename(target)),
+    evict: (target) => order.push(path.basename(target)) > 0,
   });
   assert.deepEqual(order, ["mac-b.enc", "mac-c.enc"], "oldest verification first; local copies, fresh rows and other jobs skipped");
   assert.equal(result.read, 2);
@@ -73,7 +73,7 @@ test("reverifyOffsiteOnly honors the byte cap but lets the first file of a night
   driveFile(f, "mac-big.enc", { bytes: 5000, verifiedDaysAgo: 90 });
   driveFile(f, "mac-mid.enc", { bytes: 800, verifiedDaysAgo: 80 });
   driveFile(f, "mac-small.enc", { bytes: 100, verifiedDaysAgo: 70 });
-  const result = reverifyOffsiteOnly({ ...f, ownsName: owns, maxFiles: 10, maxBytes: 1000, now: NOW });
+  const result = reverifyOffsiteOnly({ ...f, ownsName: owns, maxFiles: 10, maxBytes: 1000, now: NOW, evict: () => true });
   assert.equal(result.read, 1, "the big first file is read alone");
   assert.equal(result.bytes, 5000);
 
@@ -81,7 +81,7 @@ test("reverifyOffsiteOnly honors the byte cap but lets the first file of a night
   driveFile(g, "mac-mid.enc", { bytes: 800, verifiedDaysAgo: 90 });
   driveFile(g, "mac-mid2.enc", { bytes: 800, verifiedDaysAgo: 85 });
   driveFile(g, "mac-small.enc", { bytes: 100, verifiedDaysAgo: 80 });
-  const second = reverifyOffsiteOnly({ ...g, ownsName: owns, maxFiles: 10, maxBytes: 1000, now: NOW });
+  const second = reverifyOffsiteOnly({ ...g, ownsName: owns, maxFiles: 10, maxBytes: 1000, now: NOW, evict: () => true });
   assert.equal(second.read, 2, "800 + 100 fit; the second 800 does not");
   assert.equal(second.bytes, 900);
 });
@@ -91,7 +91,7 @@ test("a mismatch is reported and its ledger row is left exactly as it was", () =
   const target = driveFile(f, "mac-damaged.enc", { verifiedDaysAgo: 60 });
   const before = loadLedger(f.ledgerPath).ledger["mac-damaged.enc"];
   fs.writeFileSync(target, crypto.randomBytes(100));
-  const result = reverifyOffsiteOnly({ ...f, ownsName: owns, now: NOW });
+  const result = reverifyOffsiteOnly({ ...f, ownsName: owns, now: NOW, evict: () => true });
   assert.deepEqual(result.mismatches, ["mac-damaged.enc"]);
   assert.deepEqual(loadLedger(f.ledgerPath).ledger["mac-damaged.enc"], before);
 });
@@ -105,9 +105,23 @@ test("minAgeMs can differ per name (snapshots 30 days, mirror objects 90)", () =
     ownsName: owns,
     now: NOW,
     minAgeMs: (name) => (name.includes("mirror") ? 90 * DAY : 30 * DAY),
+    evict: () => true,
   });
   assert.equal(result.read, 1);
   assert.equal(result.due, 1);
+});
+
+test("a read without a confirmed eviction checks the bytes but never refreshes the row", () => {
+  const f = fixture();
+  driveFile(f, "mac-cached.enc", { verifiedDaysAgo: 60 });
+  const before = loadLedger(f.ledgerPath).ledger["mac-cached.enc"];
+  for (const evict of [undefined, () => false, () => { throw new Error("not uploaded"); }]) {
+    const result = reverifyOffsiteOnly({ ...f, ownsName: owns, now: NOW, evict });
+    assert.equal(result.read, 1);
+    assert.equal(result.cacheReads, 1);
+    assert.deepEqual(result.mismatches, []);
+  }
+  assert.deepEqual(loadLedger(f.ledgerPath).ledger["mac-cached.enc"], before, "the file stays due");
 });
 
 test("a transient Drive error is retried before a re-read counts as failed", () => {
@@ -120,7 +134,7 @@ test("a transient Drive error is retried before a re-read counts as failed", () 
     return fs.readFileSync(file);
   };
   const waits = [];
-  const result = reverifyOffsiteOnly({ ...f, ownsName: owns, now: NOW, readFile, waitSync: (ms) => waits.push(ms) });
+  const result = reverifyOffsiteOnly({ ...f, ownsName: owns, now: NOW, readFile, waitSync: (ms) => waits.push(ms), evict: () => true });
   assert.equal(result.read, 1);
   assert.deepEqual(result.failures, []);
   assert.deepEqual(waits, [2000, 4000]);
@@ -135,14 +149,19 @@ test("sourceCheck re-copies a rewritten local file of the same size that the led
   fs.mkdirSync(offsiteRoot);
   const name = "daily-20261002T1130Z-exhibition-panels.tar.enc";
   const ledgerPath = path.join(sourceDir, ".offsite-verified.json");
+  const fixedSecond = 1_790_000_000;
   fs.writeFileSync(path.join(sourceDir, name), Buffer.alloc(10240, 1));
+  fs.utimesSync(path.join(sourceDir, name), fixedSecond, fixedSecond);
   syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir, ledgerPath, sourceCheck: true, now: NOW });
   assert.ok(loadLedger(ledgerPath).ledger[name].sourceMtimeMs > 0);
 
-  // Same size, different bytes, newer mtime: the church-style check alone would trust the old row.
+  // Same size, different bytes, and the old mtime put back: only ctime and
+  // inode show the change, and the church-style check alone would trust the old row.
+  const before = fs.statSync(path.join(sourceDir, name));
+  fs.rmSync(path.join(sourceDir, name));
   fs.writeFileSync(path.join(sourceDir, name), Buffer.alloc(10240, 2));
-  const later = new Date(Date.now() + 5000);
-  fs.utimesSync(path.join(sourceDir, name), later, later);
+  fs.utimesSync(path.join(sourceDir, name), fixedSecond, fixedSecond);
+  assert.equal(fs.statSync(path.join(sourceDir, name)).mtimeMs, before.mtimeMs);
   const second = syncOffsiteOnce({ sourceDir, offsiteRoot, offsiteDir, ledgerPath, sourceCheck: true, now: NOW });
   assert.equal(second.copied, 1, "the changed local file is copied again");
   assert.ok(fs.readFileSync(path.join(offsiteDir, name)).equals(Buffer.alloc(10240, 2)));
