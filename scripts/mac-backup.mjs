@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DESTINATIONS, MAC_BACKUP_DIR, MAC_HOME, SETS, assertDestinationAllowed, isEnabled } from "./mac-sets.mjs";
 import { probeWorkMarkers, walkSet } from "./mac-walk.mjs";
+import { inspectGitSet } from "./mac-snapshot.mjs";
 
 const args = process.argv.slice(2);
 const DRY_RUN = args.includes("--dry-run");
@@ -37,7 +38,7 @@ function loadState() {
   }
 }
 
-function dryRun() {
+async function dryRun() {
   const state = loadState();
   let problems = 0;
   console.log(`Mac data backup — ${new Date().toLocaleString()}  [DRY RUN]`);
@@ -51,24 +52,37 @@ function dryRun() {
         continue;
       }
       if (set.kind === "git") {
-        const present = set.git.repos.filter((repo) => fs.existsSync(path.join(MAC_HOME, repo, ".git")));
-        const missing = set.git.repos.length - present.length;
-        if (present.length === 0) problems += 1;
-        console.log(`  ${present.length ? "ok" : "!!"} ${head} enabled  ${present.length} repos${missing ? `, ${missing} missing` : ""}  due`);
+        let info;
+        try {
+          info = await inspectGitSet(set, { home: MAC_HOME });
+        } catch (error) {
+          problems += 1;
+          console.log(`  !! ${head} enabled  could not be inspected (${error.code ?? error.name ?? "Error"})`);
+          continue;
+        }
+        const bad = info.missing > 0 || info.secrets > 0 || info.markers > 0 || info.problems.length > 0;
+        if (bad) problems += 1;
+        const parts = [`${info.repos} repos`, `unpushed ${formatBytes(info.bundleBytes)}`, `missing ${info.missing}`, `key-shaped text ${info.secrets}`];
+        if (set.destination === "personal") parts.push(`work markers ${info.markers}`);
+        if (info.problems.length) parts.push(`problems ${info.problems.length}`);
+        console.log(`  ${bad ? "!!" : "ok"} ${head} enabled  ${parts.join(" · ")}  due`);
         continue;
       }
       let walk;
       let markers;
       try {
         walk = walkSet(set, { home: MAC_HOME });
-        markers = set.destination === "personal" ? probeWorkMarkers(set, walk, { home: MAC_HOME }) : null;
+        markers = set.destination === "personal" ? await probeWorkMarkers(set, walk, { home: MAC_HOME }) : null;
       } catch (error) {
         problems += 1;
         console.log(`  !! ${head} enabled  could not be walked (${error.code ?? error.name ?? "Error"})`);
         continue;
       }
       const count = walk.files.length + walk.sqliteDbs.length;
-      const bad = walk.unreadable.length > 0 || count === 0 || (markers && markers.total > 0);
+      // A missing source fails the set, except in a frozen static set, whose
+      // seed copy stays on Drive (Section 5 reports that once, not nightly).
+      const missingFails = walk.missing.length > 0 && !set.static;
+      const bad = walk.unreadable.length > 0 || count === 0 || missingFails || (markers && markers.total > 0);
       if (bad) problems += 1;
       const prior = state.sets?.[set.name];
       const due = prior?.fingerprint === walk.fingerprint ? `unchanged since ${String(prior.writtenAt ?? "").slice(0, 10)}` : "due";
@@ -103,4 +117,4 @@ if (!DRY_RUN) {
   console.error("The real Mac data run arrives in Section 5. Use --dry-run.");
   process.exit(2);
 }
-process.exit(dryRun());
+process.exit(await dryRun());

@@ -13,7 +13,7 @@
  *     may be partially recoverable and it is the only copy), but is marked
  *     as a real failure rather than a quiet success.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -73,6 +73,104 @@ export function dumpSqlite(dbPath) {
     fs.rmSync(`${tmp}-wal`, { force: true });
     fs.rmSync(`${tmp}-shm`, { force: true });
   }
+}
+
+/**
+ * Run sqlite3 (optionally under `lockf`) as a killable child process, so a
+ * caller's deadline or abort really stops it. Lane 0 finding 8: the old
+ * execFileSync path had no timeout, so a stuck snapshot could hold the shared
+ * backup lock forever.
+ */
+function runAsync(args, { timeoutMs = 10 * 60 * 1000, signal, lock } = {}) {
+  return new Promise((resolve, reject) => {
+    const command = lock ? "/usr/bin/lockf" : SQLITE;
+    const argv = lock ? ["-k", "-t", String(lock.waitSeconds ?? 600), lock.file, SQLITE, ...args] : args;
+    const child = spawn(command, argv, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk.slice(0, 2000); });
+    const fail = (code, message) => {
+      child.kill("SIGKILL");
+      reject(Object.assign(new Error(message), { code }));
+    };
+    const timer = setTimeout(() => fail("SQLITE_TIMEOUT", "sqlite snapshot timed out"), timeoutMs);
+    const onAbort = () => fail("ABORT_ERR", "sqlite snapshot aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (code === 0) resolve(stdout);
+      else if (lock && code === 75) reject(Object.assign(new Error("database lock busy"), { code: "SQLITE_LOCK_BUSY" }));
+      else reject(Object.assign(new Error(`sqlite3 exited ${code}: ${stderr.trim().slice(0, 200)}`), { code: "SQLITE_FAILED" }));
+    });
+  });
+}
+
+/**
+ * A consistent snapshot of a live database in a private temp folder, for the
+ * Mac data job. `VACUUM INTO` copies the database inside ONE read
+ * transaction, so a busy writer cannot make it restart page by page the way
+ * `.backup` does (Lane 0 finding 8), and the copy is a plain, compact file
+ * with no WAL. `lock` holds an app's own lock file while copying (Browser
+ * Shield). The temp copy is the one documented plaintext exception: it lives
+ * a few seconds in the per-user TMPDIR (0700 folder) and `cleanup()` removes
+ * it; callers call cleanup in `finally`.
+ */
+export async function snapshotSqliteFile(dbPath, { lock, timeoutMs, signal } = {}) {
+  if (!fs.existsSync(dbPath)) throw Object.assign(new Error("database file not found"), { code: "ENOENT" });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mac-sqlite-"));
+  fs.chmodSync(dir, 0o700);
+  const tmpPath = path.join(dir, "snapshot.db");
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  try {
+    const quoted = tmpPath.replace(/'/g, "''");
+    try {
+      await runAsync(["-readonly", dbPath, `VACUUM INTO '${quoted}'`], { timeoutMs, signal, lock });
+    } catch (error) {
+      // A WAL database whose -shm does not exist yet (an idle app, an archived
+      // copy) cannot be opened with -readonly: SQLite may not create the -shm.
+      // Fall back to a normal open, exactly as the church job's .backup does;
+      // VACUUM INTO only reads the source.
+      if (error.code !== "SQLITE_FAILED" || !/unable to open database file/.test(error.message)) throw error;
+      fs.rmSync(tmpPath, { force: true });
+      await runAsync([dbPath, `VACUUM INTO '${quoted}'`], { timeoutMs, signal, lock });
+    }
+    fs.chmodSync(tmpPath, 0o600);
+    const integrity = (await runAsync([tmpPath, "PRAGMA integrity_check;"], { timeoutMs, signal })).trim() === "ok";
+    const names = (await runAsync([tmpPath, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"], { timeoutMs, signal }))
+      .split("\n").map((name) => name.trim()).filter(Boolean);
+    const tables = {};
+    for (const name of names) {
+      const count = await runAsync([tmpPath, `SELECT COUNT(*) FROM "${name.replace(/"/g, '""')}";`], { timeoutMs, signal });
+      tables[name] = parseInt(count.trim(), 10) || 0;
+    }
+    return { tmpPath, integrityOk: integrity, tables, rows: Object.values(tables).reduce((a, b) => a + b, 0), cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+/**
+ * Integrity and row counts of a database file that is already a private temp
+ * copy (Mac verify and restore rehearsals), with the same deadline handling.
+ */
+export async function inspectSqliteFile(dbPath, { timeoutMs, signal } = {}) {
+  const integrity = (await runAsync([dbPath, "PRAGMA integrity_check;"], { timeoutMs, signal })).trim() === "ok";
+  const names = (await runAsync([dbPath, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"], { timeoutMs, signal }))
+    .split("\n").map((name) => name.trim()).filter(Boolean);
+  const tables = {};
+  for (const name of names) {
+    tables[name] = parseInt((await runAsync([dbPath, `SELECT COUNT(*) FROM "${name.replace(/"/g, '""')}";`], { timeoutMs, signal })).trim(), 10) || 0;
+  }
+  return { integrityOk: integrity, tables, rows: Object.values(tables).reduce((a, b) => a + b, 0) };
 }
 
 /**

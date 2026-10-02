@@ -200,7 +200,7 @@ test("a per-set allowlist releases a false positive", () => {
   assert.ok(allowed.files.some((file) => file.rel === "Projects/logs/secretary-notes.md"));
 });
 
-test("the work-marker probe counts hits in personal text files and SQLite rows, by content not folder name", () => {
+test("the work-marker probe counts hits in personal text files and SQLite rows, by content not folder name", async () => {
   const home = fs.mkdtempSync(path.join(TEST_ROOT, "markers-home-"));
   writeFile(home, "Projects/logs/a.txt", "ordinary church notes\n");
   writeFile(home, "Projects/logs/b.txt", "follow up with OptimuMedicine billing\n");
@@ -209,13 +209,13 @@ test("the work-marker probe counts hits in personal text files and SQLite rows, 
   execFileSync("/usr/bin/sqlite3", [db, "CREATE TABLE t(note TEXT); INSERT INTO t VALUES ('hello'), ('see revenue cycle sheet');"]);
   const set = { ...SETS.find((item) => item.name === "app-state"), sources: ["Projects/logs"] };
   const walk = walkSet(set, { home });
-  const counts = probeWorkMarkers(set, walk, { home });
+  const counts = await probeWorkMarkers(set, walk, { home });
   assert.deepEqual({ text: counts.textHits, sqlite: counts.sqliteHits }, { text: 1, sqlite: 1 });
 
   const clean = path.join(home, "clean.db");
   execFileSync("/usr/bin/sqlite3", [clean, "CREATE TABLE t(note TEXT); INSERT INTO t VALUES ('hello');"]);
   const sqliteSet = { ...SETS.find((item) => item.name === "personal-flow-db"), sqlite: { db: "clean.db" } };
-  assert.equal(probeWorkMarkers(sqliteSet, walkSet(sqliteSet, { home }), { home }).total, 0);
+  assert.equal((await probeWorkMarkers(sqliteSet, walkSet(sqliteSet, { home }), { home })).total, 0);
 });
 
 test("the dry run writes nothing, never touches the Keychain, prints no work paths, and exits 1 on missing sources", () => {
@@ -233,4 +233,12 @@ test("the dry run writes nothing, never touches the Keychain, prints no work pat
   assert.match(result.stdout, /om-workspace .* 1 files/);
   assert.equal(fs.existsSync(MAC_BACKUP_DIR), false, "nothing was written");
   assert.equal(fs.existsSync(DESTINATIONS.work.offsiteDir), false);
+});
+
+test("a destination that cannot be resolved (a symlink loop) is refused, not checked by its written path", () => {
+  const loopDir = path.join(MAC_OFFSITE_ROOT, "Automation", "Backups", "loop");
+  fs.mkdirSync(path.dirname(loopDir), { recursive: true });
+  fs.symlinkSync(loopDir, loopDir);
+  const personal = SETS.find((set) => set.name === "app-state");
+  assert.throws(() => assertDestinationAllowed(personal, path.join(loopDir, "inner")), /cannot resolve the destination/);
 });

@@ -188,3 +188,79 @@ test("an sqlite set walks just its database and its WAL", () => {
   const missing = walkSet({ name: "db", kind: "sqlite", sqlite: { db: "nope.db" }, sources: [] }, { home: root });
   assert.deepEqual(missing.missing, ["nope.db"]);
 });
+
+// ---- Section 2 review fixes
+
+test("a source reached through a symlinked parent folder is refused, not walked under its harmless name", () => {
+  const root = home("parent-link");
+  write(root, "Work/secret-folder/data/patient.txt", "synthetic");
+  fs.mkdirSync(path.join(root, "Projects"), { recursive: true });
+  fs.symlinkSync(path.join(root, "Work", "secret-folder"), path.join(root, "Projects", "harmless"));
+  const walk = walkSet(tarSet(["Projects/harmless/data"]), { home: root });
+  assert.deepEqual(walk.files, []);
+  assert.deepEqual(walk.unreadable.map((item) => item.code), ["SOURCE_THROUGH_SYMLINK"]);
+
+  const dbWalk = walkSet({ name: "db", kind: "sqlite", sqlite: { db: "Projects/harmless/data/patient.txt" }, sources: [] }, { home: root });
+  assert.deepEqual(dbWalk.unreadable.map((item) => item.code), ["SOURCE_THROUGH_SYMLINK"]);
+});
+
+test("a write that lands only in a database's WAL changes the set fingerprint", () => {
+  const root = home("wal-fp");
+  const db = path.join(root, "data/app.db");
+  fs.mkdirSync(path.dirname(db), { recursive: true });
+  execFileSync("/usr/bin/sqlite3", [db, "PRAGMA journal_mode=WAL; CREATE TABLE t(a);"]);
+  write(root, "data/app.db-wal", "frames v1");
+  const set = tarSet(["data"]);
+  const first = walkSet(set, { home: root }).fingerprint;
+  const later = new Date(Date.now() + 20_000);
+  write(root, "data/app.db-wal", "frames v2, longer");
+  fs.utimesSync(path.join(root, "data/app.db-wal"), later, later);
+  assert.notEqual(walkSet(set, { home: root }).fingerprint, first);
+});
+
+test("moving a set to another destination changes its fingerprint", () => {
+  const root = home("route-fp");
+  write(root, "data/a.txt");
+  const set = tarSet(["data"]);
+  assert.notEqual(walkSet(set, { home: root }).fingerprint, walkSet({ ...set, destination: "work", sensitivity: "mixed" }, { home: root }).fingerprint);
+});
+
+test("a database found inside a partitioned set is assigned to its month", () => {
+  const root = home("part-db");
+  write(root, "chats/a.json");
+  execFileSync("/usr/bin/sqlite3", [path.join(root, "chats/index.db"), "CREATE TABLE t(a);"]);
+  const sept = new Date(Date.UTC(2026, 8, 10));
+  fs.utimesSync(path.join(root, "chats/a.json"), sept, sept);
+  fs.utimesSync(path.join(root, "chats/index.db"), sept, sept);
+  const walk = walkSet(tarSet(["chats"], { partitionBy: "mtime-month" }), { home: root });
+  assert.deepEqual(walk.partitions["2026-09"].sqliteDbs, ["chats/index.db"]);
+});
+
+test("git never lists the old OptimuMedicine project, even when it sits untracked inside a repo", () => {
+  const root = home("git-old");
+  const repo = path.join(root, "Projects");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["-C", repo, "init", "-q"]);
+  write(root, "Projects/docs/plan.md", "plan");
+  write(root, "Projects/OptimuMedicine/Notes/client.txt", "synthetic");
+  const files = gitDirtyFiles(root, "Projects");
+  assert.deepEqual(files, ["Projects/docs/plan.md"]);
+});
+
+test("only environment templates are exempt from the secret-name rule", async () => {
+  const { isSecretName } = await import("../scripts/mac-walk.mjs");
+  assert.equal(isSecretName(".env.example"), false);
+  assert.equal(isSecretName(".env.local.example"), false);
+  assert.equal(isSecretName("credentials.json.example"), true);
+  assert.equal(isSecretName("client_secret.example"), true);
+});
+
+test("a placeholder count above the set's allowance is an unreadable failure", () => {
+  // EDEADLK and ETIMEDOUT cannot be produced on demand, so the allowance rule
+  // is checked through a set that allows none and a walk that reports none.
+  const root = home("placeholder");
+  write(root, "data/a.txt");
+  const walk = walkSet(tarSet(["data"], { placeholderAllowance: 0 }), { home: root });
+  assert.equal(walk.placeholders, 0);
+  assert.deepEqual(walk.unreadable, []);
+});

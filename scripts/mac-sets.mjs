@@ -237,6 +237,10 @@ export const SETS = [
     kind: "git",
     cadence: "weekly",
     sensitivity: "personal",
+    // Reviewed 2026-10-02: the only key-shaped text in these repos is the
+    // worship duty app's Firebase web config, whose API key is public by
+    // design (it ships in the app's pages and is restricted in Firebase).
+    allowKeyShapesIn: ["Projects/worship-duty-app:firebase-config.js"],
     git: {
       repos: [
         "Projects/worship-duty-app",
@@ -294,6 +298,10 @@ export const SETS = [
     compress: true,
     sensitivity: "phi-work",
     sources: [OM],
+    // Four folders in the work project time out on every read (EDEADLK or
+    // ETIMEDOUT, measured 2026-10-02): leftover cloud placeholders nothing on
+    // this Mac can open. Up to four are tolerated; a fifth fails the set.
+    placeholderAllowance: 4,
     exclude: [
       `${OM}/.git`,
       `${OM}/Reference Documents/MP Cloud Help Center`,
@@ -472,7 +480,12 @@ function realpathLoose(target) {
   for (;;) {
     try {
       return path.join(fs.realpathSync(current), ...missing.reverse());
-    } catch {
+    } catch (error) {
+      // Only a folder that does not exist yet may be resolved through its
+      // parent; a permission error or a symlink loop refuses the write.
+      if (error.code !== "ENOENT") {
+        throw Object.assign(new Error(`cannot resolve the destination (${error.code})`), { code: "DESTINATION_REFUSED" });
+      }
       const parent = path.dirname(current);
       if (parent === current) return path.resolve(target);
       missing.push(path.basename(current));

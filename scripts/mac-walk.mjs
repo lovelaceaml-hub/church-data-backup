@@ -17,6 +17,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { snapshotSqliteFile } from "./sqlite.mjs";
+
 // ---------------------------------------------------------------- secrets
 
 // Plan D9. Names are matched against the file's own name; folders against any
@@ -49,7 +51,9 @@ const SECRET_FOLDER_SEGMENTS = new Set([".ssh", ".plaud", ".supabase", ".mcp-aut
 const SECRET_FOLDER_PREFIXES = [".local/share/signal-cli", ".claude/local-recovery"];
 
 export function isSecretName(name) {
-  if (/^\.env\..*\.example$|^\.env\.example$|\.example$/.test(name)) return false;
+  // Only environment templates are exempt (.env.example, .env.local.example);
+  // credentials.json.example and the like stay held back.
+  if (/^\.env(\..*)?\.example$/.test(name)) return false;
   return SECRET_NAME_PATTERNS.some((pattern) => pattern.test(name));
 }
 
@@ -82,6 +86,11 @@ export function hasSecretContent(buffer) {
 // personal set. Deliberately specific: the bare words "claim" and "EOB" hit
 // hundreds of unrelated church and documentation files (measured 2026-10-02).
 const WORK_MARKER = /optimumedicine|revenue cycle|\bhmsa\b|mp cloud|\bom-rcm\b|\bclaim (?:id|number|status)\b|\bremittance advice\b/i;
+// The same markers as SQL LIKE terms (lower-cased text). "hmsa" matches more
+// broadly here than the word-bounded regex, which only errs toward work.
+const WORK_MARKER_LIKE = [
+  "optimumedicine", "revenue cycle", "hmsa", "mp cloud", "om-rcm", "claim id", "claim number", "claim status", "remittance advice",
+];
 
 export function hasWorkMarker(text) {
   return WORK_MARKER.test(text);
@@ -161,9 +170,20 @@ export function expandSource(home, source) {
  * `git --no-optional-locks status` so nothing is written into the repo.
  * Deleted paths are skipped (there is nothing to copy).
  */
+/**
+ * Pathspecs that keep git itself out of the old OptimuMedicine project when a
+ * repository contains it (the Projects index does), so `--untracked-files=all`
+ * never even traverses it (Lane 0 finding 22).
+ */
+export function oldProjectPathspec(home, repoAbs) {
+  const rel = path.relative(repoAbs, path.join(home, OLD_PROJECT));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return [];
+  return ["--", ".", `:(exclude,literal)${rel}`];
+}
+
 export function gitDirtyFiles(home, repoRel, { exec = execFileSync } = {}) {
   const repo = path.join(home, repoRel);
-  const out = exec("git", ["--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"], {
+  const out = exec("git", ["--no-optional-locks", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", ...oldProjectPathspec(home, repo)], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     maxBuffer: 64 * 1024 * 1024,
@@ -184,6 +204,23 @@ export function gitDirtyFiles(home, repoRel, { exec = execFileSync } = {}) {
 }
 
 // ---------------------------------------------------------------- walking
+
+/**
+ * True when every folder between HOME and `rel` is a real folder. A source
+ * reached through a symlinked parent could be somewhere else entirely (for
+ * example inside a work folder under a harmless name), so it is refused.
+ */
+function ancestorsAreReal(home, rel) {
+  const parts = rel.split("/");
+  for (let i = 1; i < parts.length; i += 1) {
+    try {
+      if (fs.lstatSync(path.join(home, ...parts.slice(0, i))).isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
 
 const HEADER_BYTES = 16;
 const TEXT_SCAN_LIMIT = 1024 * 1024;
@@ -208,8 +245,8 @@ function readSmall(abs, size) {
 }
 
 function setConfigDigest(set) {
-  const { name, kind, compress, sources, exclude, partitionBy, rawSqlite, keepRegenerable, allowSecrets } = set;
-  return JSON.stringify({ name, kind, compress, sources, exclude, partitionBy, rawSqlite, keepRegenerable, allowSecrets });
+  const { name, kind, compress, sources, exclude, partitionBy, rawSqlite, keepRegenerable, allowSecrets, destination, sensitivity } = set;
+  return JSON.stringify({ name, kind, compress, sources, exclude, partitionBy, rawSqlite, keepRegenerable, allowSecrets, destination, sensitivity });
 }
 
 function fingerprintOf(set, files) {
@@ -344,11 +381,14 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
   if (set.kind === "sqlite") {
     const rel = set.sqlite.db;
     try {
-      const stat = fs.statSync(path.join(home, rel));
+      const stat = fs.lstatSync(path.join(home, rel));
+      if (stat.isSymbolicLink() || !ancestorsAreReal(home, rel)) {
+        throw Object.assign(new Error("database path goes through a symlink"), { code: "SOURCE_THROUGH_SYMLINK" });
+      }
       result.files.push({ rel, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, mode: stat.mode, type: "file" });
       for (const suffix of ["-wal"]) {
         try {
-          const side = fs.statSync(path.join(home, `${rel}${suffix}`));
+          const side = fs.lstatSync(path.join(home, `${rel}${suffix}`));
           result.files.push({ rel: `${rel}${suffix}`, size: side.size, mtimeMs: side.mtimeMs, ctimeMs: side.ctimeMs, ino: side.ino, mode: side.mode, type: "file" });
         } catch {
           // no WAL file
@@ -376,8 +416,21 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
         result.missing.push(source);
         continue;
       }
-      for (const rel of matches) visit(rel);
+      for (const rel of matches) {
+        if (!ancestorsAreReal(home, rel)) {
+          result.unreadable.push({ rel, code: "SOURCE_THROUGH_SYMLINK" });
+          continue;
+        }
+        visit(rel);
+      }
     }
+  }
+
+  // Lane 0 / Section 2 review: a timeout or deadlock on read is accepted as a
+  // cloud placeholder only up to the set's reviewed allowance; any more is an
+  // unreadable failure, so a real read problem cannot hide behind the label.
+  if (result.placeholders > (set.placeholderAllowance ?? 0)) {
+    result.unreadable.push({ rel: "", code: "EPLACEHOLDER" });
   }
 
   // -wal and -shm files of a database that is snapshotted are never archived raw.
@@ -388,21 +441,35 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
 
   result.files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   result.bytes = result.files.reduce((sum, file) => sum + file.size, 0);
-  const sqliteStats = result.sqliteDbs.map((rel) => {
-    const stat = fs.statSync(path.join(home, rel));
-    return { rel, type: "sqlite", size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, mode: stat.mode };
-  });
+  // A database's -wal and -shm are part of its fingerprint: new rows can sit
+  // only in the WAL while the main file is untouched.
+  const sqliteStats = result.sqliteDbs.flatMap((rel) => ["", "-wal", "-shm"].flatMap((suffix) => {
+    try {
+      const stat = fs.lstatSync(path.join(home, `${rel}${suffix}`));
+      return [{ rel: `${rel}${suffix}`, type: "sqlite", size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, ino: stat.ino, mode: stat.mode }];
+    } catch {
+      return [];
+    }
+  }));
   result.fingerprint = fingerprintOf(set, [...result.files, ...sqliteStats]);
 
   if (set.partitionBy === "mtime-month") {
     const partitions = {};
     for (const file of result.files) {
       const key = partitionKey(file);
-      partitions[key] ??= { files: [], bytes: 0, fingerprint: "" };
+      partitions[key] ??= { files: [], sqliteDbs: [], sqliteStats: [], bytes: 0, fingerprint: "" };
       partitions[key].files.push(file);
       partitions[key].bytes += file.size;
     }
-    for (const value of Object.values(partitions)) value.fingerprint = fingerprintOf(set, value.files);
+    for (const rel of result.sqliteDbs) {
+      const main = sqliteStats.find((item) => item.rel === rel);
+      const key = partitionKey(main);
+      partitions[key] ??= { files: [], sqliteDbs: [], sqliteStats: [], bytes: 0, fingerprint: "" };
+      partitions[key].sqliteDbs.push(rel);
+      partitions[key].sqliteStats.push(...sqliteStats.filter((item) => item.rel === rel || item.rel.startsWith(`${rel}-`)));
+      partitions[key].bytes += main.size;
+    }
+    for (const value of Object.values(partitions)) value.fingerprint = fingerprintOf(set, [...value.files, ...value.sqliteStats]);
     result.partitions = partitions;
   }
   return result;
@@ -413,7 +480,7 @@ export function walkSet(set, { home, gitExec = execFileSync } = {}) {
  * files under 1 MiB, and every text column of the SQLite databases it found.
  * Returns numbers only, never which file matched.
  */
-export function probeWorkMarkers(set, walk, { home, sqliteExec = execFileSync } = {}) {
+export async function probeWorkMarkers(set, walk, { home, sqliteExec = execFileSync } = {}) {
   const counts = { nameHits: 0, textHits: 0, sqliteHits: 0 };
   const allow = new Set(set.markerAllowlist ?? []);
   for (const file of walk.files) {
@@ -433,11 +500,18 @@ export function probeWorkMarkers(set, walk, { home, sqliteExec = execFileSync } 
   counts.probeErrors = 0;
   for (const rel of dbs) {
     if (allow.has(rel)) continue;
+    // Probed on a consistent VACUUM INTO copy (the documented short-lived
+    // TMPDIR temp), never on the live file, so rows still in the WAL count.
+    let snap;
     try {
-      if (sqliteHasWorkMarker(path.join(home, rel), sqliteExec)) counts.sqliteHits += 1;
+      const lock = set.kind === "sqlite" && set.sqlite.lock ? { file: path.join(home, set.sqlite.lock), waitSeconds: 600 } : undefined;
+      snap = await snapshotSqliteFile(path.join(home, rel), { lock });
+      if (sqliteHasWorkMarker(snap.tmpPath, sqliteExec)) counts.sqliteHits += 1;
     } catch {
       // A database that cannot be probed is not assumed clean.
       counts.probeErrors += 1;
+    } finally {
+      snap?.cleanup();
     }
   }
   counts.total = counts.nameHits + counts.textHits + counts.sqliteHits + counts.probeErrors;
@@ -445,11 +519,7 @@ export function probeWorkMarkers(set, walk, { home, sqliteExec = execFileSync } 
 }
 
 function sqliteHasWorkMarker(dbPath, exec) {
-  // immutable=1 opens without taking locks or creating -shm files, so the
-  // probe works on a database whose folder this job may not write to. It may
-  // read a slightly stale page set, which is fine for a yes/no count.
-  const uri = `file:${encodeURI(dbPath).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`;
-  const run = (sql) => exec("/usr/bin/sqlite3", ["-readonly", uri, sql], {
+  const run = (sql) => exec("/usr/bin/sqlite3", ["-readonly", dbPath, sql], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 120_000,
@@ -457,7 +527,7 @@ function sqliteHasWorkMarker(dbPath, exec) {
   });
   const quoteId = (name) => `"${name.replace(/"/g, '""')}"`;
   const tables = run("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';").split("\n").filter(Boolean);
-  const terms = ["%optimumedicine%", "%revenue cycle%", "%hmsa%", "%mp cloud%"];
+  const terms = WORK_MARKER_LIKE.map((term) => `%${term}%`);
   for (const table of tables) {
     const columns = run(`SELECT name FROM pragma_table_info('${table.replace(/'/g, "''")}');`).split("\n").filter(Boolean);
     if (!columns.length) continue;
