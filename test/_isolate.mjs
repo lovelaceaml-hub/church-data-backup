@@ -14,11 +14,24 @@
 // /Users/anthony/Backups/church-data/.offsite-verified.json by an earlier run of
 // this suite. Two sibling repositories had the same class of bug in a worse
 // form, writing into a production log and into the shared fleet heartbeat file.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 export const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "church-backup-test-"));
+
+// Every test file's synthetic data goes when its process ends (on 2026-10-02
+// a day of runs had left about 10 GB behind). Folders a test locked with
+// chmod 000 are reopened first so they can be removed.
+process.on("exit", () => {
+  try {
+    execFileSync("/bin/chmod", ["-R", "u+rwx", TEST_ROOT], { stdio: "ignore" });
+  } catch {
+    // best effort
+  }
+  fs.rmSync(TEST_ROOT, { recursive: true, force: true });
+});
 
 process.env.CHURCH_BACKUP_DIR = path.join(TEST_ROOT, "local");
 process.env.CHURCH_BACKUP_OFFSITE_ROOT = path.join(TEST_ROOT, "drive");
