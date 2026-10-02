@@ -14,7 +14,9 @@
     "mac": "node scripts/mac-backup.mjs",
     "mac:dry": "node scripts/mac-backup.mjs --dry-run",
     "test:large": "MAC_BACKUP_LARGE_TESTS=1 node --test test/mac-lib-streaming.test.mjs",
-    "mac:status": "node scripts/mac-backup.mjs --status"
+    "mac:status": "node scripts/mac-backup.mjs --status",
+    "mac:verify": "node scripts/mac-verify.mjs",
+    "mac:restore": "node scripts/mac-restore.mjs"
   },
   "dependencies": {
     "firebase-tools": "15.26.0",
