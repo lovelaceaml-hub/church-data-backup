@@ -73,8 +73,15 @@ export async function verify({ all = false, setName = null, offsite = 0, log = c
       for (const group of byGroup.values()) {
         if (all) chosen.push(...group);
         else {
-          chosen.push(group.at(-1));
-          const extra = group.filter((item) => item.offsite && item !== group.at(-1)).slice(-offsite);
+          const newest = group.at(-1);
+          chosen.push(newest);
+          // With --offsite, the Drive copy of the newest snapshot is opened too
+          // (when a local copy exists, the listing above only holds that one).
+          const driveTwin = path.join(dest.offsiteDir, newest.name);
+          if (offsite > 0 && !newest.offsite && fs.existsSync(driveTwin)) {
+            chosen.push({ ...newest, file: driveTwin, dir: dest.offsiteDir, offsite: true });
+          }
+          const extra = group.filter((item) => item.offsite && item !== newest).slice(-offsite);
           chosen.push(...extra);
         }
       }

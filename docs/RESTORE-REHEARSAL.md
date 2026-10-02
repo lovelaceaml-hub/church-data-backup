@@ -2,6 +2,32 @@
 
 *An untested backup is worse than none, because it makes you feel safe. This is the test.*
 
+## October 2, 2026 — PASSED — Mac data backup, first real run and rehearsals
+
+The first real run of `com.anthony.mac-data-backup` (started by hand under launchd at 11:55 AM,
+plain files, no encryption by Anthony's decision) finished green: **23 of 23 sets ok**. Drive then
+held 22 snapshot files and 534 media files (1.61 GB) in `Automation/Backups/mac-data`, and 20
+snapshot files (0.69 GB) in `Work/OptimuMedicine/Backups/mac-work-data`, each with a ledger row
+from a genuine read. `npm run mac:verify -- --offsite 3`: **48 verified, 0 failed** (every set's
+newest snapshot, locally and on Drive, plus sampled media files).
+
+One rehearsal per kind into `~/Backups/mac-data/rehearsal/` (counts only; work sets show no
+names), then `--clean-rehearsal`:
+
+| Kind | Set | Result |
+|---|---|---|
+| tar, personal | app-state | 242 of 242 files restored |
+| tar, work | om-rcm-runs | 213 of 213 files restored |
+| sqlite, personal | personal-flow-db | integrity ok, 9 tables, 26 of 26 rows |
+| sqlite, work | codex-app-db | integrity ok, 13 tables, 770 of 770 rows |
+| git (anchor), personal | code-not-on-github | 5 repos rebuilt in empty repositories, 1,298 commits, 1 untracked file |
+| git (anchor), work | om-git | 6 repos, 1,193 commits, 4 of 4 uncommitted patches apply, 126 untracked files, 5 detached work branches |
+| media copy | media-libraries | 209 pictures copied back from Drive, each matching its recorded SHA-256 |
+
+Not yet proven (waits for real nights, Section 10 of the plan): every file confirmed uploaded by
+Google, a restore from a Drive-only copy after eviction, and an incremental git snapshot on top
+of its anchor on real data.
+
 ## August 10, 2026 — PASSED — encrypted backup and restore-readability verification
 
 A real encrypted backup completed at **2:20 PM** with exit 0 and reached **7/7 sources**:
