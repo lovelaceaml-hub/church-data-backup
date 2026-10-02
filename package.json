@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Nightly encrypted backups of the church app databases and the shared Supabase project, with a rehearsed restore.",
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.mjs",
     "test:receipt": "node --test test/receipt.test.mjs",
     "backup": "node scripts/backup.mjs",
     "backup:dry": "node scripts/backup.mjs --dry-run",

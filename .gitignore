@@ -11,3 +11,14 @@ data/
 .env.*
 node_modules/
 .DS_Store
+.claude/
+# Plain backups (no encryption since 2026-10-02) must never land here either.
+daily-*.json
+weekly-*.json
+cutover-*.json
+*.sqlite
+*.sqlite.gz
+*.tar
+*.tar.gz
+*.git.json.gz
+mac-2*
