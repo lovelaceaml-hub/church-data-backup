@@ -237,6 +237,18 @@ export async function openNoFollow(readFrom, declared) {
   return handle;
 }
 
+function ancestorsReal(home, rel) {
+  const parts = rel.split("/");
+  for (let i = 1; i < parts.length; i += 1) {
+    try {
+      if (!fs.lstatSync(path.join(home, ...parts.slice(0, i))).isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * The tar stream for a list of entries. `stats` is filled in as the stream is
  * consumed: vanished (gone before it could be read), changedDuringRead (stat
@@ -308,7 +320,10 @@ export function tarStream(items, { home, sources = new Map(), signal, stats }) {
       return { stable: true };
     }
     if (!before.isFile()) return { stable: true };
-    const handle = await openNoFollow(abs, before);
+    // Every folder between HOME and the file must still be a real folder: a
+    // parent swapped for a symlink after the walk could otherwise lead the
+    // read outside the set (Section 3 review).
+    const handle = sources.has(rel) || ancestorsReal(home, rel) ? await openNoFollow(abs, before) : null;
     if (!handle) {
       // Gone or swapped before its read. If an earlier read of it is already
       // in the archive, that copy may be torn: it is never counted as backed up.
@@ -405,6 +420,9 @@ export async function writeTarSnapshot(set, walk, { home, outDir, stamp, pass, s
       sqlite,
     };
     const manifestFile = writeManifest(outDir, name, manifest, pass);
+    // A torn file (changed, then gone before its re-read) may sit in the
+    // archive as a padded or partial copy: the snapshot is not ok.
+    if (stats.torn.length) problems.push(`${stats.torn.length} file(s) torn during the read`);
     return {
       file,
       manifestFile,
@@ -513,33 +531,6 @@ function fromHome(home, rel) {
   return path.isAbsolute(rel) ? rel : path.join(home, rel);
 }
 
-/**
- * The commits every remote has right now: the tips of its branches and tags
- * (`git ls-remote`, 45 s, never prompts). Returns null when any remote cannot
- * be reached, so callers fall back to the safe path.
- */
-async function remoteTips(repo, remotes) {
-  if (!remotes.length) return null;
-  const tips = new Set();
-  for (const remote of remotes) {
-    let out;
-    try {
-      out = await runCapture(GIT, ["--no-optional-locks", "-C", repo, "ls-remote", "--heads", "--tags", remote], {
-        env: { ...GIT_ENV, GIT_SSH_COMMAND: "ssh -o BatchMode=yes -o ConnectTimeout=10" },
-        timeoutMs: 45_000,
-      });
-    } catch {
-      return null;
-    }
-    if (out.code !== 0) return null;
-    for (const line of out.stdout.toString("utf8").split("\n")) {
-      const sha = line.split("\t")[0];
-      if (/^[0-9a-f]{40}$/.test(sha)) tips.add(sha);
-    }
-  }
-  return tips;
-}
-
 function bundlePrerequisites(bundle) {
   const end = bundle.indexOf("\n\n");
   const header = bundle.subarray(0, end > 0 ? end : Math.min(bundle.length, 65536)).toString("utf8");
@@ -554,9 +545,26 @@ async function positiveRefs(repo) {
   return refs;
 }
 
-async function createBundle(repoOrWorktree, positive, { full = false } = {}) {
-  const args = full ? ["bundle", "create", "-", ...positive] : ["bundle", "create", "-", ...positive, "--not", "--remotes"];
-  const result = await git(repoOrWorktree, args, { maxBytes: BUNDLE_CAP });
+/** Commits among `shas` that exist in this repository (others cannot be negated). */
+async function localCommits(repo, shas) {
+  const found = [];
+  for (const sha of shas ?? []) {
+    const exists = await git(repo, ["cat-file", "-e", `${sha}^{commit}`]).catch(() => ({ code: 1 }));
+    if (exists.code === 0) found.push(sha);
+  }
+  return found;
+}
+
+/**
+ * A bundle of `positive`. With `base` (the tips recorded by this set's last
+ * anchor snapshot) it holds only what is new since that anchor, and every
+ * commit it builds on is inside the anchor's own bundle, so a restore never
+ * depends on GitHub keeping a commit (Section 3 review). Without `base` it
+ * holds the full history: that is the anchor.
+ */
+async function createBundle(repoOrWorktree, positive, { base = null } = {}) {
+  const negatives = base ? (await localCommits(repoOrWorktree, base)).map((sha) => `^${sha}`) : [];
+  const result = await git(repoOrWorktree, ["bundle", "create", "-", ...positive, ...negatives], { maxBytes: BUNDLE_CAP });
   if (result.code !== 0) {
     if (/empty bundle/i.test(result.stderr)) return null;
     throw Object.assign(new Error(`git bundle failed: ${result.stderr.trim().slice(0, 160)}`), { code: "GIT_BUNDLE_FAILED" });
@@ -564,34 +572,12 @@ async function createBundle(repoOrWorktree, positive, { full = false } = {}) {
   return result.stdout;
 }
 
-/**
- * A bundle made with `--not --remotes` needs its base commits to exist on
- * GitHub at restore time. Local remote-tracking refs can be stale after a
- * force-push or a deleted branch (Section 3 review), so each base commit must
- * be an ancestor of a tip the remote has RIGHT NOW. "verified" when proven,
- * "unreachable" when GitHub could not be asked, "missing" when a base commit
- * is not under any current tip.
- */
-async function prerequisitesOnRemote(repo, prerequisites, tips) {
-  if (!prerequisites.length) return "verified";
-  if (!tips) return "unreachable";
-  const localTips = [];
-  for (const tip of tips) {
-    const exists = await git(repo, ["cat-file", "-e", `${tip}^{commit}`]).catch(() => ({ code: 1 }));
-    if (exists.code === 0) localTips.push(tip);
-  }
-  for (const sha of prerequisites) {
-    let found = false;
-    for (const tip of localTips) {
-      const ancestor = await git(repo, ["merge-base", "--is-ancestor", sha, tip]).catch(() => ({ code: 1 }));
-      if (ancestor.code === 0) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) return "missing";
-  }
-  return "verified";
+/** The commits a later incremental bundle builds on: every local ref tip plus detached HEADs. */
+async function currentTips(repo, worktrees) {
+  const out = await gitText(repo, ["for-each-ref", "--format=%(objectname)", "refs/heads", "refs/tags", "refs/stash"]);
+  const tips = new Set(out.split("\n").filter((sha) => /^[0-9a-f]{40}$/.test(sha)));
+  for (const wt of worktrees) if (wt.detached && /^[0-9a-f]{40}$/.test(wt.head ?? "")) tips.add(wt.head);
+  return [...tips].sort();
 }
 
 async function captureUntracked(worktree, home, problems) {
@@ -644,28 +630,16 @@ async function captureUntracked(worktree, home, problems) {
  * (Lane 0 finding 16). Every git call uses --no-optional-locks; nothing is
  * written into any repository.
  */
-async function captureRepo(home, repoRel, problems) {
+async function captureRepo(home, repoRel, problems, { base = null } = {}) {
   const repo = path.join(home, repoRel);
   const remotes = (await gitText(repo, ["remote"])).split("\n").filter(Boolean);
   const remoteUrls = {};
   for (const remote of remotes) remoteUrls[remote] = (await gitText(repo, ["remote", "get-url", remote])).trim();
   const refs = (await gitText(repo, ["for-each-ref", "--format=%(objectname) %(refname)"])).split("\n").filter(Boolean);
-  const tips = await remoteTips(repo, remotes);
   const positive = await positiveRefs(repo);
-
-  // Unpushed work only, when its base commits are proven to be on GitHub now.
-  // Otherwise the bundle carries the full history, so a restore never depends
-  // on GitHub keeping a commit (a force-push, a deleted branch, an
-  // unreachable remote, a repo with no remote at all).
-  let bundle = await createBundle(repo, positive);
-  let prerequisites = bundle ? bundlePrerequisites(bundle) : [];
-  let prerequisitesState = bundle ? await prerequisitesOnRemote(repo, prerequisites, tips) : "verified";
-  let fullHistory = false;
-  if (bundle && prerequisitesState !== "verified") {
-    bundle = await createBundle(repo, positive, { full: true });
-    prerequisites = [];
-    fullHistory = true;
-  }
+  const fullHistory = !base;
+  const bundle = await createBundle(repo, positive, { base });
+  const prerequisites = bundle ? bundlePrerequisites(bundle) : [];
 
   const worktrees = [];
   for (const wt of parseWorktrees(await gitText(repo, ["worktree", "list", "--porcelain"]))) {
@@ -676,11 +650,7 @@ async function captureRepo(home, repoRel, problems) {
       if (diff.code !== 0) problems.push(`git diff failed in one worktree`);
       else entry.patch = diff.stdout.toString("utf8");
       if (wt.detached) {
-        let detachedBundle = await createBundle(wt.path, ["HEAD"]);
-        if (detachedBundle && (await prerequisitesOnRemote(wt.path, bundlePrerequisites(detachedBundle), tips)) !== "verified") {
-          detachedBundle = await createBundle(wt.path, ["HEAD"], { full: true });
-          entry.detachedFullHistory = true;
-        }
+        const detachedBundle = await createBundle(wt.path, ["HEAD"], { base });
         if (detachedBundle) entry.detachedBundleBase64 = detachedBundle.toString("base64");
       }
     }
@@ -693,12 +663,11 @@ async function captureRepo(home, repoRel, problems) {
   return {
     rel: repoRel,
     remotes: remoteUrls,
-    remoteReachable: tips !== null,
     refs,
     bundleBase64: bundle ? bundle.toString("base64") : null,
     prerequisites,
-    prerequisitesOk: !fullHistory,
     fullHistory,
+    tips: await currentTips(repo, worktrees),
     positive,
     worktrees,
   };
@@ -755,6 +724,9 @@ async function repoContent(home, captured) {
     const changed = await git(wtPath, ["diff", "--name-only", "-z", "HEAD", ...oldProjectPathspec(home, wtPath)]).catch(() => null);
     if (changed && changed.code === 0) {
       for (const file of changed.stdout.toString("utf8").split("\0").filter(Boolean)) {
+        // The name itself, straight from git's NUL-separated list (a quoted
+        // path in the textual patch cannot hide it).
+        parts.push({ file, buffer: Buffer.from(file, "utf8"), pathOnly: true });
         try {
           const stat = fs.lstatSync(path.join(wtPath, file));
           if (!stat.isFile()) continue;
@@ -887,7 +859,12 @@ export async function inspectGitSet(set, { home }) {
   return result;
 }
 
-export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal } = {}) {
+/**
+ * `anchor` is this set's last anchor ({ tips: { repoRel: [sha] } }); without
+ * one, or for a repo the anchor does not cover, the capture carries full
+ * history and this snapshot becomes the new anchor (manifest `anchor: true`).
+ */
+export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal, anchor = null } = {}) {
   const name = snapshotName({ stamp, set: set.name, ext: "git.json.gz" });
   const file = path.join(outDir, name);
   refuseExisting(file);
@@ -900,7 +877,8 @@ export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal 
       problems.push("a repository is missing");
       continue;
     }
-    const captured = await captureRepo(home, repoRel, problems);
+    const base = anchor?.tips?.[repoRel] ?? null;
+    const captured = await captureRepo(home, repoRel, problems, { base });
     const counts = await classifyCapture(home, set, captured);
     if (counts.secrets) throw Object.assign(new Error("key-shaped text in a git capture; nothing written"), { code: "SECRET_IN_GIT" });
     if (counts.markers) throw Object.assign(new Error("work material found in a personal git set; nothing written"), { code: "WORK_MARKER" });
@@ -923,17 +901,24 @@ export async function writeGitSnapshot(set, { home, outDir, stamp, pass, signal 
       rel: repo.rel,
       refs: repo.refs.length,
       bundleBytes: repo.bundleBase64 ? Math.floor((repo.bundleBase64.length * 3) / 4) : 0,
-      prerequisitesOk: repo.prerequisitesOk,
+      fullHistory: repo.fullHistory,
       worktrees: repo.worktrees.length,
       detachedBundles: repo.worktrees.filter((wt) => wt.detachedBundleBase64).length,
       untracked: repo.worktrees.reduce((sum, wt) => sum + wt.untracked.length, 0),
     };
   });
+  const parsedRepos = repos.map((json) => JSON.parse(json));
+  // An anchor: every repo carries full history. Its tips are what later
+  // incremental bundles build on.
+  const isAnchor = parsedRepos.length > 0 && parsedRepos.every((repo) => repo.fullHistory);
   const manifest = {
     kind: "mac-git",
     version: 1,
     set: set.name,
     takenAt: new Date().toISOString(),
+    anchor: isAnchor,
+    anchorName: isAnchor ? name : (anchor?.name ?? null),
+    tips: Object.fromEntries(parsedRepos.map((repo) => [repo.rel, repo.tips])),
     repos: summary,
     plaintextSha256: result.plaintextSha256,
     plaintextBytes: result.plaintextBytes,
@@ -1142,7 +1127,9 @@ export async function checkSnapshot(encPath, manifestPath, pass, { signal, timeo
           const file = embedded.get(item.rel);
           if (!fs.existsSync(file)) return { ok: false, reason: "an embedded database is missing" };
           const info = await inspectSqliteFile(file, { signal, timeoutMs });
-          if (!info.integrityOk && item.integrityOk) return { ok: false, reason: "an embedded database fails its integrity check" };
+          if (!info.integrityOk) {
+            return { ok: false, reason: "an embedded database fails its integrity check", integrityOnly: item.integrityOk === false };
+          }
           if (JSON.stringify(info.tables) !== JSON.stringify(item.tables)) return { ok: false, reason: "an embedded database's row counts differ" };
         }
       } finally {
@@ -1159,7 +1146,11 @@ export async function checkSnapshot(encPath, manifestPath, pass, { signal, timeo
         await pipeline([...stages, fs.createWriteStream(tmp, { mode: 0o600 })], signal ? { signal } : {});
         await done;
         const info = await inspectSqliteFile(tmp, { signal });
-        if (!info.integrityOk && manifest.integrityOk) return { ok: false, reason: "sqlite integrity check failed" };
+        // Never ok for a database that fails integrity_check. When the
+        // manifest already recorded that failure, the file is still the only
+        // copy of a damaged database: `integrityOnly` tells the runner to keep
+        // it but report the set as failed.
+        if (!info.integrityOk) return { ok: false, reason: "sqlite integrity check failed", integrityOnly: manifest.integrityOk === false };
         if (JSON.stringify(info.tables) !== JSON.stringify(manifest.tables)) return { ok: false, reason: "sqlite row counts differ" };
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
@@ -1198,6 +1189,7 @@ export async function checkSnapshot(encPath, manifestPath, pass, { signal, timeo
 
   const digest = hash.digest("hex");
   if (digest !== manifest.plaintextSha256 || bytes !== manifest.plaintextBytes) return { ok: false, reason: "plaintext hash differs from the manifest" };
+  if (manifest.kind === "mac-tar" && (manifest.torn ?? []).length) return { ok: false, reason: "a file was torn during the read" };
   return { ok: true, manifest };
 }
 

@@ -106,7 +106,7 @@ function set(fields) {
   };
 }
 
-export const SETS = [
+const CATALOG = [
   // ------------------------------------------------------------- personal
   set({
     name: "app-state",
@@ -461,6 +461,20 @@ export const SETS = [
     sqlite: { db: "Projects/personal-plaud/data/personal-plaud.db" },
   }),
 ];
+
+/**
+ * The catalog. Tests of the whole nightly run may swap in a small synthetic
+ * catalog through MAC_BACKUP_TEST_SETS (a JSON file of set fields); it is
+ * only honoured when MAC_BACKUP_HOME also points away from the real home, so
+ * it can never change what the real job backs up.
+ */
+function loadCatalog() {
+  const file = process.env.MAC_BACKUP_TEST_SETS;
+  if (!file || MAC_HOME === REAL_HOME) return CATALOG;
+  return JSON.parse(fs.readFileSync(file, "utf8")).map((fields) => set(fields));
+}
+
+export const SETS = loadCatalog();
 
 /**
  * Answers that switch on an answer-gated set. Section 9 adds a key here (and

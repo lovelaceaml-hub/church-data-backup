@@ -78,44 +78,6 @@ function gitListing(repo) {
 
 const setFor = (fields = {}) => ({ name: "code-test", kind: "git", destination: "work", sensitivity: "mixed", git: { repos: ["Projects/app"] }, ...fields });
 
-test("a git snapshot restores from the remote alone: bundle, patch, untracked files and the detached commit", async () => {
-  const f = fixture();
-  const before = gitListing(f.repo);
-  const outDir = scratch("git-out");
-  const result = await writeGitSnapshot(setFor(), { home: f.home, outDir, stamp: snapshotStamp(), pass: PASS });
-  assert.equal(gitListing(f.repo), before, ".git is untouched by the capture");
-  assert.equal(result.ok, true, result.problems.join(", "));
-  assert.equal((await checkSnapshot(result.file, result.manifestFile, PASS)).ok, true);
-
-  const doc = JSON.parse(zlib.gunzipSync(decryptFrom(result.file, PASS)).toString("utf8"));
-  const captured = doc.repos[0];
-  assert.equal(captured.remotes.origin, f.remote, "the remote URL is recorded for a restore after losing the Mac");
-  assert.equal(captured.prerequisitesOk, true);
-
-  // Restore as after losing the Mac: only the remote and the snapshot exist.
-  const restore = path.join(scratch("git-restore"), "app");
-  execFileSync("git", ["clone", "-q", captured.remotes.origin, restore], { env: ENV });
-  const bundleFile = path.join(path.dirname(restore), "main.bundle");
-  fs.writeFileSync(bundleFile, Buffer.from(captured.bundleBase64, "base64"));
-  git(restore, "fetch", "-q", bundleFile, "refs/heads/*:refs/remotes/backup/*");
-  assert.equal(git(restore, "log", "--format=%s", "-2", "backup/main").trim(), "unpushed 2\nunpushed 1 (large)");
-  assert.ok(!git(restore, "log", "--format=%s", "backup/main").includes("stale branch"), "the tag-archived commit is not duplicated in the bundle");
-
-  const main = captured.worktrees.find((wt) => !wt.detached);
-  git(restore, "checkout", "-q", "backup/main");
-  const patchFile = path.join(path.dirname(restore), "main.patch");
-  fs.writeFileSync(patchFile, main.patch);
-  assert.equal(spawnSync("git", ["-C", restore, "apply", "--check", patchFile], { env: ENV }).status, 0);
-  assert.deepEqual(main.untracked.map((file) => file.rel), ["scratch/idea.txt"], "untracked present, ignored build output absent");
-
-  const detached = captured.worktrees.find((wt) => wt.detached);
-  assert.ok(detached.detachedBundleBase64, "a detached HEAD's unpushed commit is bundled");
-  const detachedBundle = path.join(path.dirname(restore), "detached.bundle");
-  fs.writeFileSync(detachedBundle, Buffer.from(detached.detachedBundleBase64, "base64"));
-  git(restore, "fetch", "-q", detachedBundle, "HEAD:refs/remotes/backup/detached");
-  assert.equal(git(restore, "log", "--format=%s", "-1", "backup/detached").trim(), "detached commit");
-});
-
 test("key-shaped text in an untracked file is held back, and in a patch it stops the snapshot", async () => {
   const f = fixture();
   const fakeKey = ["gh", "p_", "x".repeat(36)].join("");
@@ -185,30 +147,6 @@ test("the git fingerprint changes with a new edit to an already modified file, a
   assert.equal((await inspectGitSet(missing, { home: f.home })).missing, 1);
 });
 
-test("when GitHub no longer has a bundle's base commit, the capture falls back to full history and still restores", async () => {
-  const f = fixture();
-  // Rewrite the remote's main so the pushed commit the local work builds on is gone there.
-  const other = path.join(scratch("git-other"), "app");
-  execFileSync("git", ["clone", "-q", f.remote, other], { env: ENV });
-  git(other, "checkout", "-q", "--orphan", "rewritten");
-  write(other, "new.txt", "history rewritten\n");
-  git(other, "add", "new.txt");
-  git(other, "commit", "-q", "-m", "force-pushed history");
-  git(other, "push", "-q", "--force", "origin", "rewritten:main");
-  git(other, "push", "-q", "origin", "--delete", "archive/stale");
-
-  const result = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-fp-out"), stamp: snapshotStamp(), pass: PASS });
-  const doc = JSON.parse(zlib.gunzipSync(decryptFrom(result.file, PASS)).toString("utf8"));
-  const captured = doc.repos[0];
-  assert.equal(captured.fullHistory, true);
-  const restore = path.join(scratch("git-fp-restore"), "app");
-  execFileSync("git", ["clone", "-q", f.remote, restore], { env: ENV });
-  const bundleFile = path.join(path.dirname(restore), "all.bundle");
-  fs.writeFileSync(bundleFile, Buffer.from(captured.bundleBase64, "base64"));
-  git(restore, "fetch", "-q", bundleFile, "refs/heads/*:refs/remotes/backup/*");
-  assert.equal(git(restore, "log", "--format=%s", "backup/main").trim().split("\n").at(-1), "first, pushed");
-});
-
 test("local tags and the stash are captured, and a secret file name in an unpushed commit stops the snapshot", async () => {
   const f = fixture();
   git(f.repo, "tag", "local-only-tag");
@@ -229,4 +167,69 @@ test("local tags and the stash are captured, and a secret file name in an unpush
     writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-name-out"), stamp: snapshotStamp(), pass: PASS }),
     (error) => error.code === "SECRET_IN_GIT"
   );
+});
+
+/** Fetch bundles into a fresh, empty repository: no remote, no live repo. */
+function restoreFromBundles(label, bundles) {
+  const restore = path.join(scratch(label), "app");
+  fs.mkdirSync(restore, { recursive: true });
+  execFileSync("git", ["init", "-q", restore], { env: ENV });
+  bundles.forEach((b64, index) => {
+    const file = path.join(path.dirname(restore), `part-${index}.bundle`);
+    fs.writeFileSync(file, Buffer.from(b64, "base64"));
+    git(restore, "fetch", "-q", file, "refs/heads/*:refs/remotes/backup/*", "refs/tags/*:refs/tags/*");
+  });
+  return restore;
+}
+
+test("an anchor plus a later incremental restore everything from the backup alone, with no GitHub and no live repo", async () => {
+  const f = fixture();
+  const before = gitListing(f.repo);
+  const anchorResult = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-anchor-out"), stamp: snapshotStamp(), pass: PASS });
+  assert.equal(gitListing(f.repo), before, ".git is untouched by the capture");
+  assert.equal(anchorResult.ok, true, anchorResult.problems.join(", "));
+  assert.equal(anchorResult.manifest.anchor, true);
+  assert.equal((await checkSnapshot(anchorResult.file, anchorResult.manifestFile, PASS)).ok, true);
+  const anchorDoc = JSON.parse(zlib.gunzipSync(decryptFrom(anchorResult.file, PASS)).toString("utf8"));
+  assert.equal(anchorDoc.repos[0].remotes.origin, f.remote, "the remote URL is recorded too");
+
+  // New work after the anchor, then GitHub loses its history (force-push, deleted tag).
+  write(f.repo, "after.md", "after the anchor\n");
+  git(f.repo, "add", "after.md");
+  git(f.repo, "commit", "-q", "-m", "after the anchor");
+  const other = path.join(scratch("git-other"), "app");
+  execFileSync("git", ["clone", "-q", f.remote, other], { env: ENV });
+  git(other, "checkout", "-q", "--orphan", "rewritten");
+  write(other, "new.txt", "history rewritten\n");
+  git(other, "add", "new.txt");
+  git(other, "commit", "-q", "-m", "force-pushed history");
+  git(other, "push", "-q", "--force", "origin", "rewritten:main");
+  git(other, "push", "-q", "origin", "--delete", "archive/stale");
+
+  const anchor = { name: path.basename(anchorResult.file), tips: anchorResult.manifest.tips };
+  const incResult = await writeGitSnapshot(setFor(), { home: f.home, outDir: scratch("git-inc-out"), stamp: snapshotStamp(new Date(Date.now() + 2000)), pass: PASS, anchor });
+  assert.equal(incResult.manifest.anchor, false);
+  assert.equal((await checkSnapshot(incResult.file, incResult.manifestFile, PASS)).ok, true);
+  const incDoc = JSON.parse(zlib.gunzipSync(decryptFrom(incResult.file, PASS)).toString("utf8"));
+  assert.ok(incDoc.repos[0].bundleBase64.length < anchorDoc.repos[0].bundleBase64.length / 4, "the incremental is small");
+
+  const restore = restoreFromBundles("git-restore", [anchorDoc.repos[0].bundleBase64, incDoc.repos[0].bundleBase64]);
+  const log = git(restore, "log", "--format=%s", "backup/main").trim().split("\n");
+  assert.deepEqual(log.slice(0, 3), ["after the anchor", "unpushed 2", "unpushed 1 (large)"]);
+  assert.equal(log.at(-1), "first, pushed");
+  assert.match(git(restore, "tag", "--list"), /archive\/stale/, "the tag GitHub deleted is still in the backup");
+
+  const main = incDoc.repos[0].worktrees.find((wt) => !wt.detached);
+  git(restore, "checkout", "-q", "backup/main");
+  const patchFile = path.join(path.dirname(restore), "main.patch");
+  fs.writeFileSync(patchFile, main.patch);
+  assert.equal(spawnSync("git", ["-C", restore, "apply", "--check", patchFile], { env: ENV }).status, 0);
+  assert.deepEqual(main.untracked.map((file) => file.rel), ["scratch/idea.txt"], "untracked present, ignored build output absent");
+
+  const detachedAnchor = anchorDoc.repos[0].worktrees.find((wt) => wt.detached);
+  assert.ok(detachedAnchor.detachedBundleBase64, "a detached HEAD's commits are bundled");
+  const detachedFile = path.join(path.dirname(restore), "detached.bundle");
+  fs.writeFileSync(detachedFile, Buffer.from(detachedAnchor.detachedBundleBase64, "base64"));
+  git(restore, "fetch", "-q", detachedFile, "HEAD:refs/remotes/backup/detached");
+  assert.equal(git(restore, "log", "--format=%s", "-1", "backup/detached").trim(), "detached commit");
 });

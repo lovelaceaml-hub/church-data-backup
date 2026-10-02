@@ -15,6 +15,15 @@ export const UPLOAD_GRACE_MS = 48 * HOUR_MS;
 export const REREAD_RED_DAYS = 120;
 export const SHRINK_LIMIT = 0.3;
 export const PRUNE_HOLD_MS = 30 * DAY_MS;
+export const ANCHOR_EVERY_MS = 30 * DAY_MS;
+
+/** A git set takes a full-history anchor monthly, and whenever a repo is not yet covered. */
+export function anchorDue(set, entry, now) {
+  const anchor = entry?.anchor;
+  if (!anchor?.name || !anchor.tips) return true;
+  if (now - Date.parse(anchor.takenAt) >= ANCHOR_EVERY_MS) return true;
+  return set.git.repos.some((repo) => !anchor.tips[repo]);
+}
 
 export function stateKey(set, partition = null) {
   return partition ? `${set.name}.m${partition}` : set.name;
@@ -40,7 +49,9 @@ export function isDue(set, entry, fingerprint, now, { partition = null } = {}) {
 
 /** Plan D5 and Lane 0 finding 10: what Drive keeps for one group. */
 export function retentionFor(set, key, entry) {
-  const pinned = entry?.seed ? [entry.seed] : [];
+  // Seeds of static sets, and the last three git anchors (every incremental
+  // git bundle builds on its anchor), are never pruned.
+  const pinned = [...(entry?.seed ? [entry.seed] : []), ...(entry?.anchors ?? [])];
   if (key !== set.name) return { latest: 2, pinned };
   if (set.cadence === "nightly") return { daily: 14, weekly: 8, pinned };
   if (set.cadence === "once") return { latest: 1, pinned };

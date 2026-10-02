@@ -184,3 +184,16 @@ test("a deadline while waiting on an app's lock kills lockf and its command, and
   assert.ok(Date.now() - started < 5000);
   assert.equal(macSqliteTemps().length, before, "the temp folder is gone");
 });
+
+test("aborting a snapshot while sqlite3 is working kills it and settles promptly", async () => {
+  const home = scratch("abort-running");
+  const db = path.join(home, "big.db");
+  sql(db, "CREATE TABLE t(a, b); INSERT INTO t SELECT value, randomblob(4000) FROM generate_series(1, 60000);");
+  const before = macSqliteTemps().length;
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 50);
+  const started = Date.now();
+  await assert.rejects(snapshotSqliteFile(db, { signal: controller.signal, timeoutMs: 60_000 }), (error) => error.code === "ABORT_ERR");
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(macSqliteTemps().length, before);
+});

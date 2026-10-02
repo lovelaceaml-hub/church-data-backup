@@ -1230,6 +1230,12 @@ export function pruneOffsite({
         held.push({ name: doomed.name, reason: "not_owned" });
         continue;
       }
+      // A Drive file this job never verified (no ledger row) is never touched:
+      // it may be a copy still being made, or not ours at all.
+      if (!ledger[doomed.name]) {
+        held.push({ name: doomed.name, reason: "no_ledger_row" });
+        continue;
+      }
       const newer = group.keep.filter((entry) => newestFirst(entry, doomed) < 0);
       if (newer.length === 0) {
         held.push({ name: doomed.name, reason: "no_newer_copy" });
@@ -1406,9 +1412,22 @@ export const CHILD_RESULT_MARKER = "@@CHILD_RESULT ";
  * result as one stdout line `@@CHILD_RESULT <json>`; every other line is
  * passed through to this process's stdout.
  */
-export function runNodeChild({ script, args = [], env = process.env, timeoutMs, graceMs = 5_000 }) {
+export function runNodeChild({ script, args = [], env = process.env, timeoutMs, graceMs = 5_000, wrap = [] }) {
   return new Promise((resolve) => {
-    const child = spawnChild(process.execPath, [script, ...args], { env, stdio: ["ignore", "pipe", "inherit"] });
+    // `wrap` runs the child under another command, for example
+    // ["/usr/bin/lockf", "-s", "-k", "-t", "3600", lockFile] so the child holds
+    // the shared Drive lock. The child gets its own process group, so the
+    // deadline stops the wrapper and the Node script together.
+    const [command, ...prefix] = wrap.length ? wrap : [process.execPath];
+    const argv = wrap.length ? [...prefix, process.execPath, script, ...args] : [script, ...args];
+    const child = spawnChild(command, argv, { env, detached: true, stdio: ["ignore", "pipe", "inherit"] });
+    const signalGroup = (name) => {
+      try {
+        process.kill(-child.pid, name);
+      } catch {
+        child.kill(name);
+      }
+    };
     let result;
     let timedOut = false;
     let buffered = "";
@@ -1433,8 +1452,8 @@ export function runNodeChild({ script, args = [], env = process.env, timeoutMs, 
     let killTimer;
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      killTimer = setTimeout(() => child.kill("SIGKILL"), graceMs);
+      signalGroup("SIGTERM");
+      killTimer = setTimeout(() => signalGroup("SIGKILL"), graceMs);
     }, timeoutMs);
     child.on("close", (code, signal) => {
       clearTimeout(timer);
