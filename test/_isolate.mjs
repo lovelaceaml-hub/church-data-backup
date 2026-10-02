@@ -25,3 +25,15 @@ process.env.CHURCH_BACKUP_OFFSITE_ROOT = path.join(TEST_ROOT, "drive");
 process.env.CHURCH_BACKUP_OFFSITE = path.join(TEST_ROOT, "drive", "Backups", "church-data");
 process.env.CHURCH_BACKUP_VERIFIED_LEDGER = path.join(TEST_ROOT, "local", ".offsite-verified.json");
 process.env.CHURCH_BACKUP_HEARTBEAT = path.join(TEST_ROOT, "heartbeats.jsonl");
+
+// The Mac data job (scripts/mac-*.mjs) resolves its own folders, its synthetic
+// home, both Drive destinations, its heartbeat and the shared lock from these.
+// Its defaults are the LIVE Mac backup folder, the real home folder, the real
+// Drive and the live church lock, so every one is pinned here.
+process.env.MAC_BACKUP_DIR = path.join(TEST_ROOT, "mac-local");
+process.env.MAC_BACKUP_HOME = path.join(TEST_ROOT, "home");
+process.env.MAC_BACKUP_OFFSITE_ROOT = path.join(TEST_ROOT, "drive");
+process.env.MAC_BACKUP_PERSONAL_OFFSITE = path.join(TEST_ROOT, "drive", "Automation", "Backups", "mac-data");
+process.env.MAC_BACKUP_WORK_OFFSITE = path.join(TEST_ROOT, "drive", "Work", "OptimuMedicine", "Backups", "mac-work-data");
+process.env.MAC_BACKUP_HEARTBEAT = path.join(TEST_ROOT, "heartbeats.jsonl");
+process.env.MAC_BACKUP_LOCK_FILE = path.join(TEST_ROOT, "local", ".backup.lock");

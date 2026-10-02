@@ -15,7 +15,6 @@
  *     and that is exactly why nobody noticed it skip July 23 2026.
  *   - Nothing unencrypted is ever written to disk.
  */
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,8 +33,8 @@ import {
   passphrase,
   promoteWeeklyCopies,
   rotate,
-  syncOffsite,
-  withTimeout,
+  runNodeChild,
+  runUnderLock,
 } from "./lib.mjs";
 import { accessToken, dumpFirestore } from "./firestore.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
@@ -134,22 +133,29 @@ const BACKUP_LOCK_FILE = path.join(BACKUP_DIR, ".backup.lock");
  * Re-enter the real backup under macOS's kernel-backed advisory lock.
  * `lockf -k` keeps the coordination file after exit, so a crashed process
  * releases the lock without leaving stale PID-reclamation races behind.
+ *
+ * The Mac data job (04:30) takes the same lock around its Drive work, so the
+ * wait is bounded: after CHURCH_BACKUP_LOCK_WAIT_SECONDS (default two hours)
+ * the run stops with a red heartbeat instead of waiting forever unseen.
  */
 function runUnderBackupLock() {
   if (DRY_RUN || process.env.CHURCH_BACKUP_LOCK_HELD === "1") return;
 
   ensureBackupDir();
-  const result = spawnSync(
-    "/usr/bin/lockf",
-    ["-s", "-k", BACKUP_LOCK_FILE, process.execPath, fileURLToPath(import.meta.url), ...process.argv.slice(2)],
-    {
-      cwd: process.cwd(),
-      env: { ...process.env, CHURCH_BACKUP_LOCK_HELD: "1" },
-      stdio: "inherit",
-    },
-  );
-  if (result.error) console.error("\n  !! Backup not started — the backup lock could not be launched.");
-  process.exit(result.status ?? 1);
+  const lock = runUnderLock({
+    lockFile: BACKUP_LOCK_FILE,
+    script: fileURLToPath(import.meta.url),
+    argv: process.argv.slice(2),
+    envFlag: "CHURCH_BACKUP_LOCK_HELD",
+    waitSeconds: Number(process.env.CHURCH_BACKUP_LOCK_WAIT_SECONDS ?? 2 * 60 * 60),
+  });
+  if (lock.launchError) console.error("\n  !! Backup not started — the backup lock could not be launched.");
+  if (lock.busy) {
+    heartbeat(false, "backup lock busy");
+    console.error("\n  !! Backup not started — another backup held the lock for the whole wait.");
+    process.exit(1);
+  }
+  process.exit(lock.status);
 }
 
 runUnderBackupLock();
@@ -310,16 +316,23 @@ if (!DRY_RUN) {
     process.env.CHURCH_BACKUP_OFFSITE_TIMEOUT_MS ?? 30 * 60 * 1000
   );
 
-  try {
-    offsite = await withTimeout(syncOffsite({ deepVerify: DEEP_VERIFY }), OFFSITE_TIMEOUT_MS);
-  } catch (err) {
-    if (err?.code === "OFFSITE_TIMEOUT") {
-      heartbeat(false, "offsite phase timed out");
-      console.error("\n  !! Offsite phase timed out; local rotation paused.");
-      process.exit(1);
-    }
-    throw err;
+  // The sync runs in a child process so the deadline can really stop it, even
+  // while a Google Drive read is stuck (see scripts/offsite-child.mjs).
+  const child = await runNodeChild({
+    script: fileURLToPath(new URL("./offsite-child.mjs", import.meta.url)),
+    args: DEEP_VERIFY ? ["--deep-verify"] : [],
+    timeoutMs: OFFSITE_TIMEOUT_MS,
+  });
+  if (child.timedOut) {
+    heartbeat(false, "offsite phase timed out");
+    console.error("\n  !! Offsite phase timed out; local rotation paused.");
+    process.exit(1);
   }
+  offsite = child.result ?? {
+    ok: false,
+    attempts: 0,
+    error: `OFFSITE_CHILD_FAILED: offsite sync process ended (${child.signal ?? `exit ${child.code}`}) without a result`,
+  };
   if (!offsite.ok) {
     failures.push(`offsite: ${offsite.error}`);
     receiptStatus = "not emitted (offsite sync not verified)";

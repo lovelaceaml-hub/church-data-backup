@@ -10,11 +10,14 @@
  *     failure on July 23 2026 went unnoticed for four days), and
  *   - it synchronizes encrypted files off the Mac with retry and verification.
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn as spawnChild, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import zlib from "node:zlib";
 
 export const HOME = os.homedir();
 export const BACKUP_DIR = process.env.CHURCH_BACKUP_DIR ?? path.join(HOME, "Backups", "church-data");
@@ -44,7 +47,7 @@ export const JOB = "church-data-backup";
 export const KEEP_DAILY = 14;
 export const KEEP_WEEKLY = 8;
 
-export function makeLedgerRow({ name, size, sha256, mtime, mtimeMs, verifiedAt }) {
+export function makeLedgerRow({ name, size, sha256, mtime, mtimeMs, verifiedAt, sourceMtimeMs }) {
   const row = {
     name,
     size: Number(size),
@@ -53,6 +56,9 @@ export function makeLedgerRow({ name, size, sha256, mtime, mtimeMs, verifiedAt }
     mtimeMs: mtimeMs !== undefined ? Number(mtimeMs) : new Date(mtime).getTime(),
     verifiedAt: typeof verifiedAt === "string" ? verifiedAt : new Date(verifiedAt).toISOString(),
   };
+  // Only the Mac data job records this (syncOffsiteOnce sourceCheck), so the
+  // church ledger's row shape is unchanged.
+  if (sourceMtimeMs !== undefined) row.sourceMtimeMs = Number(sourceMtimeMs);
   row.fileName = row.name;
   row.SHA256 = row.sha256;
   row.verified_at = row.verifiedAt;
@@ -78,6 +84,7 @@ export function loadLedger(ledgerPath = OFFSITE_LEDGER) {
             mtime: row.mtime,
             mtimeMs: row.mtimeMs,
             verifiedAt: row.verifiedAt ?? row.verified_at,
+            sourceMtimeMs: row.sourceMtimeMs,
           });
         }
       }
@@ -93,6 +100,7 @@ export function loadLedger(ledgerPath = OFFSITE_LEDGER) {
             mtime: row.mtime,
             mtimeMs: row.mtimeMs,
             verifiedAt: row.verifiedAt ?? row.verified_at,
+            sourceMtimeMs: row.sourceMtimeMs,
           });
         }
       }
@@ -216,9 +224,9 @@ const KEYCHAIN_ACCOUNT = process.env.USER || os.userInfo().username;
 // ---------------------------------------------------------------- credentials
 
 /** Read one secret from the macOS Keychain. Returns "" when absent. */
-export function keychain(service) {
+export function keychain(service, exec = execFileSync) {
   try {
-    return execFileSync("/usr/bin/security", ["find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s", service, "-w"], {
+    return exec("/usr/bin/security", ["find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s", service, "-w"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
@@ -227,24 +235,67 @@ export function keychain(service) {
   }
 }
 
+export const PASSPHRASE_SERVICE = "church-backup-passphrase";
+
+function passphraseUnavailable() {
+  const error = new Error(
+    `The backup passphrase could not be read from the Keychain (${PASSPHRASE_SERVICE}). ` +
+      "Nothing was generated or overwritten. Unlock the login keychain and run again."
+  );
+  error.code = "PASSPHRASE_UNAVAILABLE";
+  return error;
+}
+
+/**
+ * The passphrase for any job that already has encrypted backups (the Mac data
+ * job always does: it shares the church passphrase). It never generates and
+ * never writes the Keychain, because a new passphrase would silently make
+ * every earlier .enc file, and every mirror object name, unreadable.
+ */
+export function requirePassphrase({ env = process.env, exec = execFileSync } = {}) {
+  const fromEnv = env.BACKUP_PASSPHRASE?.trim();
+  if (fromEnv) return fromEnv;
+  const existing = keychain(PASSPHRASE_SERVICE, exec);
+  if (existing) return existing;
+  throw passphraseUnavailable();
+}
+
+function holdsEncryptedFiles(dir) {
+  try {
+    return fs.readdirSync(dir).some((name) => name.endsWith(".enc"));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The backup passphrase. Generated once and stored in the Keychain on first
  * run, because a backup nobody can decrypt is not a backup — and a passphrase
  * we invent per-run would make every previous file unreadable.
+ *
+ * Generation is first-run only. Once any encrypted backup exists here or on
+ * Drive, an empty Keychain read is a failure (PASSPHRASE_UNAVAILABLE), never a
+ * reason to invent a replacement key.
  */
-export function passphrase() {
-  const fromEnv = process.env.BACKUP_PASSPHRASE?.trim();
+export function passphrase({
+  env = process.env,
+  exec = execFileSync,
+  backupsExist = () => holdsEncryptedFiles(BACKUP_DIR) || holdsEncryptedFiles(OFFSITE_DIR),
+} = {}) {
+  const fromEnv = env.BACKUP_PASSPHRASE?.trim();
   if (fromEnv) return fromEnv;
 
-  const existing = keychain("church-backup-passphrase");
+  const existing = keychain(PASSPHRASE_SERVICE, exec);
   if (existing) return existing;
 
-  const generated = execFileSync("/usr/bin/openssl", ["rand", "-base64", "32"], {
+  if (backupsExist()) throw passphraseUnavailable();
+
+  const generated = exec("/usr/bin/openssl", ["rand", "-base64", "32"], {
     encoding: "utf8",
   }).trim();
-  execFileSync(
+  exec(
     "/usr/bin/security",
-    ["add-generic-password", "-U", "-a", os.userInfo().username, "-s", "church-backup-passphrase", "-w", generated],
+    ["add-generic-password", "-U", "-a", os.userInfo().username, "-s", PASSPHRASE_SERVICE, "-w", generated],
     { stdio: ["ignore", "ignore", "ignore"] }
   );
   console.log(
@@ -299,6 +350,97 @@ export function decryptFrom(inputPath, pass) {
   return result.stdout;
 }
 
+const OPENSSL_ENC_ARGS = ["enc", "-aes-256-cbc", "-pbkdf2", "-md", "sha256", "-salt", "-pass", `env:${PASS_ENV}`];
+const OPENSSL_DEC_ARGS = ["enc", "-d", "-aes-256-cbc", "-pbkdf2", "-md", "sha256", "-pass", `env:${PASS_ENV}`];
+
+function waitForExit(child) {
+  return new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+}
+
+/**
+ * Stream plaintext straight into openssl, so a set larger than memory is
+ * encrypted without any plaintext touching the disk. The SHA-256 and byte
+ * count are of the plaintext as received (before the optional gzip), which is
+ * what checkSnapshot compares after decrypting and gunzipping.
+ *
+ * Same cipher and arguments as encryptTo, so `decryptFrom` and a plain
+ * `openssl enc -d` both open the result. Atomic: .tmp, chmod 0600, rename. On
+ * any error or abort, openssl is killed and the .tmp is removed.
+ */
+export async function encryptStreamTo(finalPath, readable, pass, { signal, gzip = false } = {}) {
+  const tempPath = `${finalPath}.tmp`;
+  const hash = createHash("sha256");
+  let plaintextBytes = 0;
+  const counter = new Transform({
+    transform(chunk, _encoding, callback) {
+      hash.update(chunk);
+      plaintextBytes += chunk.length;
+      callback(null, chunk);
+    },
+  });
+
+  const openssl = spawnChild("/usr/bin/openssl", [...OPENSSL_ENC_ARGS, "-out", tempPath], {
+    env: { ...process.env, [PASS_ENV]: pass },
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  openssl.stderr.resume();
+  const exited = waitForExit(openssl);
+  const onAbort = () => openssl.kill("SIGKILL");
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    if (signal?.aborted) throw Object.assign(new Error("encryption aborted"), { code: "ABORT_ERR" });
+    const stages = [readable, counter];
+    if (gzip) stages.push(zlib.createGzip({ level: 6 }));
+    stages.push(openssl.stdin);
+    await pipeline(stages, signal ? { signal } : {});
+    const { code, signal: killedBy } = await exited;
+    if (code !== 0) {
+      throw Object.assign(new Error(`OpenSSL could not encrypt ${path.basename(finalPath)}`), {
+        code: killedBy ? "ABORT_ERR" : "ENCRYPT_FAILED",
+      });
+    }
+    fs.chmodSync(tempPath, 0o600);
+    const encryptedBytes = fs.statSync(tempPath).size;
+    fs.renameSync(tempPath, finalPath);
+    return { plaintextSha256: hash.digest("hex"), plaintextBytes, encryptedBytes };
+  } catch (error) {
+    openssl.kill("SIGKILL");
+    readable.destroy?.();
+    await exited.catch(() => {});
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Decrypt a .enc file as a stream (for files too big for decryptFrom's 512 MB
+ * buffer). `done` resolves when openssl exits cleanly and rejects on a wrong
+ * passphrase or a damaged file, so a caller must await it before trusting
+ * whatever it read from `stream`.
+ */
+export function decryptStream(inputPath, pass) {
+  const openssl = spawnChild("/usr/bin/openssl", [...OPENSSL_DEC_ARGS, "-in", inputPath], {
+    env: { ...process.env, [PASS_ENV]: pass },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  openssl.stderr.resume();
+  const done = waitForExit(openssl).then(({ code }) => {
+    if (code !== 0) {
+      throw Object.assign(
+        new Error(`Could not decrypt ${path.basename(inputPath)} — wrong passphrase, or the file is damaged.`),
+        { code: "DECRYPT_FAILED" }
+      );
+    }
+  });
+  return { stream: openssl.stdout, done, kill: () => openssl.kill("SIGKILL") };
+}
+
 // ------------------------------------------------------------------ locations
 
 export function ensureBackupDir() {
@@ -309,8 +451,31 @@ export function ensureBackupDir() {
   return BACKUP_DIR;
 }
 
+const DIGEST_CHUNK_BYTES = 8 * 1024 * 1024;
+
+/**
+ * SHA-256 of a file. The default path hashes in 8 MiB chunks, because a single
+ * readFileSync fails above 2 GiB and holds the whole file in memory. An
+ * injected readFile keeps the old whole-file behaviour, so every test seam
+ * that fakes a busy Drive read still works unchanged.
+ */
 export function fileDigest(filePath, readFile = fs.readFileSync) {
-  return createHash("sha256").update(readFile(filePath)).digest("hex");
+  if (readFile !== fs.readFileSync) {
+    return createHash("sha256").update(readFile(filePath)).digest("hex");
+  }
+  const hash = createHash("sha256");
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(DIGEST_CHUNK_BYTES);
+    for (;;) {
+      const read = fs.readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      hash.update(chunk.subarray(0, read));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
 }
 
 export function compareFiles(left, right, readFile = fs.readFileSync, statFile = fs.statSync) {
@@ -377,6 +542,10 @@ export function syncOffsiteOnce({
   copyFile = fs.copyFileSync,
   readFile = fs.readFileSync,
   statFile = fs.statSync,
+  // Mac data job only: remember the local file's mtime in each ledger row and
+  // re-copy when it changes, so a rewritten local file can never be treated as
+  // verified on the strength of an equal size and an old row.
+  sourceCheck = false,
 } = {}) {
   if (!fs.existsSync(offsiteRoot)) {
     const error = new Error("Google Drive is not mounted or signed in");
@@ -428,6 +597,8 @@ export function syncOffsiteOnce({
   const ledger = ledgerCorrupt ? {} : initialLedger;
   const newLedgerRows = {};
 
+  const sourceMark = (source) => (sourceCheck ? { sourceMtimeMs: statFile(source).mtimeMs } : {});
+
   const persistRow = (row) => {
     newLedgerRows[row.name] = row;
     saveLedgerAtomic(effectiveLedgerPath, { [row.name]: row });
@@ -451,6 +622,11 @@ export function syncOffsiteOnce({
 
     if (targetStat.size !== sourceStat.size) {
       needCopy.push({ name, source, target, reason: "size_mismatch" });
+      continue;
+    }
+
+    if (sourceCheck && ledgerRow && Number(ledgerRow.sourceMtimeMs) !== Number(sourceStat.mtimeMs)) {
+      needCopy.push({ name, source, target, reason: "source_changed" });
       continue;
     }
 
@@ -497,6 +673,7 @@ export function syncOffsiteOnce({
             mtime: targetStat.mtime,
             mtimeMs: targetStat.mtimeMs,
             verifiedAt: new Date(now).toISOString(),
+            ...sourceMark(source),
           });
           persistRow(row);
           copied += 1;
@@ -586,6 +763,7 @@ export function syncOffsiteOnce({
               mtime: newTargetStat.mtime,
               mtimeMs: newTargetStat.mtimeMs,
               verifiedAt: new Date(now).toISOString(),
+              ...sourceMark(source),
             });
             persistRow(row);
             copied += 1;
@@ -602,6 +780,7 @@ export function syncOffsiteOnce({
             mtime: targetStat.mtime,
             mtimeMs: targetStat.mtimeMs,
             verifiedAt: new Date(now).toISOString(),
+            ...sourceMark(source),
           });
           persistRow(row);
           verifiedByRead += 1;
@@ -669,6 +848,7 @@ export function syncOffsiteOnce({
               mtime: targetStat.mtime,
               mtimeMs: targetStat.mtimeMs,
               verifiedAt: new Date(now).toISOString(),
+              ...sourceMark(source),
             });
             persistRow(row);
           }
@@ -735,6 +915,7 @@ export async function syncOffsite({
   copyFile,
   readFile,
   statFile,
+  sourceCheck,
 } = {}) {
   const effectiveLedgerPath =
     ledgerPath ??
@@ -762,6 +943,7 @@ export async function syncOffsite({
         copyFile,
         readFile,
         statFile,
+        sourceCheck,
       });
       return { ok: true, attempts: attempt, ...result };
     } catch (error) {
@@ -856,6 +1038,327 @@ export function rotate(dir, prefix, source, keep, ext = ".json.enc") {
   return { kept: Math.min(files.length, keep), deleted: doomed.length };
 }
 
+// ------------------------------------------- retention, pruning, re-reads, locks
+//
+// Used by the Mac data job (scripts/mac-*.mjs). The church job does not call
+// these yet; they live here because they sit on the same ledger and the same
+// Drive mount as syncOffsiteOnce.
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function entryTime(entry) {
+  const ms = typeof entry.date === "number" ? entry.date : Date.parse(entry.date);
+  if (Number.isNaN(ms)) throw new Error(`retention entry ${entry.name} has no usable date`);
+  return ms;
+}
+
+function newestFirst(a, b) {
+  return entryTime(b) - entryTime(a) || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0);
+}
+
+/**
+ * Pick which snapshots of ONE set (or one month partition) to keep.
+ *
+ *   { latest: n }             keep the newest n entries (weekly sets, partitions)
+ *   { daily: d, weekly: w }   keep the newest entry of each of the newest d
+ *                             days, plus the newest entry of each of the w ISO
+ *                             weeks before those (nightly sets: 14 + 8)
+ *
+ * `pinned` names are always kept and do not use up a slot: a static set's seed
+ * snapshot is frozen once it is verified and is never pruned (Lane 0 finding
+ * 10). Entries are `{ name, date }`; only the entries passed in are ever
+ * considered, so names that belong to other jobs cannot be dropped here.
+ */
+export function selectRetention(entries, { daily = KEEP_DAILY, weekly = KEEP_WEEKLY, latest, pinned = [] } = {}) {
+  const pinnedSet = new Set(pinned);
+  const sorted = [...entries].sort(newestFirst);
+  const keep = new Set(sorted.filter((entry) => pinnedSet.has(entry.name)).map((entry) => entry.name));
+  const candidates = sorted.filter((entry) => !pinnedSet.has(entry.name));
+
+  if (latest !== undefined) {
+    for (const entry of candidates.slice(0, Math.max(0, latest))) keep.add(entry.name);
+  } else {
+    const days = new Set();
+    let oldestDailyDay;
+    for (const entry of candidates) {
+      const day = new Date(entryTime(entry)).toISOString().slice(0, 10);
+      if (days.has(day)) continue;
+      if (days.size >= daily) break;
+      days.add(day);
+      keep.add(entry.name);
+      oldestDailyDay = day;
+    }
+    const weeks = new Set();
+    for (const entry of candidates) {
+      const day = new Date(entryTime(entry)).toISOString().slice(0, 10);
+      if (oldestDailyDay !== undefined && day >= oldestDailyDay) continue;
+      const week = isoWeek(new Date(entryTime(entry)));
+      if (weeks.has(week)) continue;
+      if (weeks.size >= weekly) break;
+      weeks.add(week);
+      keep.add(entry.name);
+    }
+  }
+
+  const keepList = sorted.filter((entry) => keep.has(entry.name));
+  const dropList = sorted.filter((entry) => !keep.has(entry.name));
+  return { keep: keepList, drop: dropList };
+}
+
+/**
+ * Delete superseded snapshots from Drive. A file is removed only when:
+ *   - ownsName(name) accepts it (never a church file, never an unknown name);
+ *   - at least one newer file is kept in the same group, and EVERY newer kept
+ *     file has a ledger row from a genuine read AND isUploaded(name) is true.
+ * Deleting through the mount moves the file to Drive's trash (30 days).
+ * The deleted file's ledger row is removed in the same step.
+ *
+ * `groups` are selectRetention results: [{ keep: [{name,date}], drop: [...] }].
+ */
+export function pruneOffsite({
+  offsiteDir,
+  ledgerPath,
+  ownsName,
+  groups,
+  isUploaded,
+  remove = (file) => fs.rmSync(file, { force: true }),
+}) {
+  const { ledger, corrupt } = loadLedger(ledgerPath);
+  const deleted = [];
+  const held = [];
+  if (corrupt) return { deleted, held: [{ name: "*", reason: "ledger_unreadable" }] };
+
+  const uploadCache = new Map();
+  const uploaded = (name) => {
+    if (!uploadCache.has(name)) {
+      let value = false;
+      try {
+        value = isUploaded(name) === true;
+      } catch {
+        value = false;
+      }
+      uploadCache.set(name, value);
+    }
+    return uploadCache.get(name);
+  };
+
+  for (const group of groups) {
+    for (const doomed of group.drop) {
+      if (!ownsName(doomed.name)) {
+        held.push({ name: doomed.name, reason: "not_owned" });
+        continue;
+      }
+      const newer = group.keep.filter((entry) => newestFirst(entry, doomed) < 0);
+      if (newer.length === 0) {
+        held.push({ name: doomed.name, reason: "no_newer_copy" });
+        continue;
+      }
+      const unproven = newer.find((entry) => !ledger[entry.name] || !uploaded(entry.name));
+      if (unproven) {
+        held.push({ name: doomed.name, reason: ledger[unproven.name] ? "newer_not_uploaded" : "newer_not_verified" });
+        continue;
+      }
+      const target = path.join(offsiteDir, doomed.name);
+      try {
+        remove(target);
+        saveLedgerAtomic(ledgerPath, { [doomed.name]: null });
+        deleted.push(doomed.name);
+      } catch (error) {
+        held.push({ name: doomed.name, reason: error.code ?? "remove_failed" });
+      }
+    }
+  }
+  return { deleted, held };
+}
+
+/**
+ * Re-read Drive copies that no longer have a local twin, so they are still
+ * proven readable from the cloud. Oldest verification first; at most maxFiles
+ * files and maxBytes bytes a night, except that the first file of a night may
+ * be larger than maxBytes on its own (Lane 0 finding 15), so a big file is
+ * never starved forever.
+ *
+ * `evict` (optional) drops the File Provider's cached copy first so the read
+ * genuinely comes from Google, not from the local cache.
+ *
+ * A match refreshes the row's verifiedAt (it was a genuine read). A mismatch
+ * is reported and the row is left exactly as it was.
+ */
+export function reverifyOffsiteOnly({
+  offsiteDir,
+  ledgerPath,
+  localDir,
+  ownsName,
+  maxFiles = DEFAULT_VERIFY_SLICE,
+  maxBytes = 2 * 1024 ** 3,
+  minAgeMs = THIRTY_DAYS_MS,
+  now = Date.now(),
+  readFile = fs.readFileSync,
+  statFile = fs.statSync,
+  fileAttempts = 4,
+  fileBackoffMs = 2_000,
+  waitSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+  evict,
+}) {
+  const { ledger, corrupt } = loadLedger(ledgerPath);
+  const result = { read: 0, bytes: 0, mismatches: [], failures: [], missing: [], due: 0, oldestDays: 0 };
+  if (corrupt) {
+    result.failures.push({ name: "*", code: "LEDGER_UNREADABLE" });
+    return result;
+  }
+
+  const minAge = (name) => (typeof minAgeMs === "function" ? minAgeMs(name) : minAgeMs);
+  const owned = Object.values(ledger).filter((row) => ownsName(row.name));
+  const offsiteOnly = owned.filter((row) => !fs.existsSync(path.join(localDir, row.name)));
+  const due = offsiteOnly
+    .filter((row) => {
+      const verified = Date.parse(row.verifiedAt);
+      return Number.isNaN(verified) || now - verified >= minAge(row.name);
+    })
+    .sort((a, b) => (Date.parse(a.verifiedAt) || 0) - (Date.parse(b.verifiedAt) || 0) || a.name.localeCompare(b.name));
+  result.due = due.length;
+
+  const tries = Number.isInteger(fileAttempts) && fileAttempts > 0 ? fileAttempts : 4;
+  for (const row of due) {
+    if (result.read >= maxFiles) break;
+    if (result.read > 0 && result.bytes + row.size > maxBytes) continue;
+    const target = path.join(offsiteDir, row.name);
+    if (!fs.existsSync(target)) {
+      result.missing.push(row.name);
+      continue;
+    }
+    try {
+      evict?.(target);
+    } catch {
+      // Eviction is best effort; the read below still happens.
+    }
+    let lastError;
+    for (let attempt = 1; attempt <= tries; attempt += 1) {
+      try {
+        const size = statFile(target).size;
+        const digest = fileDigest(target, readFile);
+        result.read += 1;
+        result.bytes += size;
+        if (size !== row.size || digest !== row.sha256) {
+          result.mismatches.push(row.name);
+        } else {
+          const targetStat = statFile(target);
+          saveLedgerAtomic(ledgerPath, {
+            [row.name]: makeLedgerRow({
+              ...row,
+              mtime: targetStat.mtime,
+              mtimeMs: targetStat.mtimeMs,
+              verifiedAt: new Date(now).toISOString(),
+            }),
+          });
+          ledger[row.name] = { ...row, verifiedAt: new Date(now).toISOString() };
+        }
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (!isTransientOffsiteError(error) || attempt === tries) break;
+        waitSync(Math.max(0, fileBackoffMs * 2 ** (attempt - 1)));
+      }
+    }
+    if (lastError) result.failures.push({ name: row.name, code: lastError.code ?? lastError.name ?? "Error" });
+  }
+
+  let oldest = now;
+  for (const row of owned) {
+    const verified = Date.parse(ledger[row.name]?.verifiedAt ?? row.verifiedAt);
+    if (!Number.isNaN(verified)) oldest = Math.min(oldest, verified);
+  }
+  result.oldestDays = Math.floor((now - oldest) / DAY_MS);
+  return result;
+}
+
+/** lockf's exit status when -t expires before the lock is free. */
+export const LOCK_BUSY_STATUS = 75;
+
+/**
+ * Re-run `script` under the shared kernel lock, waiting at most waitSeconds.
+ * Returns { held: true } when already inside the lock (envFlag is "1"),
+ * otherwise { status, busy } once the locked child has finished. The caller
+ * decides how to report a busy lock (both jobs turn their heartbeat red).
+ */
+export function runUnderLock({
+  lockFile,
+  script,
+  argv = [],
+  envFlag,
+  waitSeconds,
+  env = process.env,
+  run = spawnSync,
+}) {
+  if (env[envFlag] === "1") return { held: true };
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
+  const result = run(
+    "/usr/bin/lockf",
+    ["-s", "-k", "-t", String(Math.max(0, Math.floor(waitSeconds))), lockFile, process.execPath, script, ...argv],
+    { cwd: process.cwd(), env: { ...env, [envFlag]: "1" }, stdio: "inherit" }
+  );
+  const status = result.status ?? 1;
+  return { held: false, status, busy: status === LOCK_BUSY_STATUS, launchError: result.error ?? null };
+}
+
+export const CHILD_RESULT_MARKER = "@@CHILD_RESULT ";
+
+/**
+ * Run a Node script in a child process that the parent can really kill.
+ * A synchronous Drive read inside the parent cannot be interrupted by a
+ * timer (Noticed item 1), but a child process can. The child reports its
+ * result as one stdout line `@@CHILD_RESULT <json>`; every other line is
+ * passed through to this process's stdout.
+ */
+export function runNodeChild({ script, args = [], env = process.env, timeoutMs, graceMs = 5_000 }) {
+  return new Promise((resolve) => {
+    const child = spawnChild(process.execPath, [script, ...args], { env, stdio: ["ignore", "pipe", "inherit"] });
+    let result;
+    let timedOut = false;
+    let buffered = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buffered += chunk;
+      let newline;
+      while ((newline = buffered.indexOf("\n")) >= 0) {
+        const line = buffered.slice(0, newline);
+        buffered = buffered.slice(newline + 1);
+        if (line.startsWith(CHILD_RESULT_MARKER)) {
+          try {
+            result = JSON.parse(line.slice(CHILD_RESULT_MARKER.length));
+          } catch {
+            result = undefined;
+          }
+        } else {
+          process.stdout.write(`${line}\n`);
+        }
+      }
+    });
+    let killTimer;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), graceMs);
+    }, timeoutMs);
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      if (buffered && !buffered.startsWith(CHILD_RESULT_MARKER)) process.stdout.write(buffered);
+      resolve({ code, signal, timedOut, result });
+    });
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolve({ code: null, signal: null, timedOut, result: undefined, launchFailed: true });
+    });
+  });
+}
+
+/** Print a child result line for runNodeChild. */
+export function reportChildResult(value) {
+  process.stdout.write(`${CHILD_RESULT_MARKER}${JSON.stringify(value)}\n`);
+}
+
 // ------------------------------------------------------------------ heartbeat
 
 export function errorTypeName(err) {
@@ -870,14 +1373,13 @@ export function errorTypeName(err) {
  * One line in the shared ledger. Watchman reads this and speaks up if the job
  * stops reporting or reports a failure, which is the whole point of writing it.
  */
-export function heartbeat(ok, detail) {
+export function heartbeat(ok, detail, { job = JOB, target = process.env.CHURCH_BACKUP_HEARTBEAT ?? HEARTBEAT } = {}) {
   try {
-    const target = process.env.CHURCH_BACKUP_HEARTBEAT ?? HEARTBEAT;
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.appendFileSync(
       target,
       `${JSON.stringify({
-        job: JOB,
+        job,
         ts: new Date().toISOString(),
         ok,
         detail: String(detail).slice(0, 400),
