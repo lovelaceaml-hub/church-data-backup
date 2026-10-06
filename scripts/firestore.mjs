@@ -6,15 +6,42 @@
  * about a thousand documents, which is ~2% of the free daily read quota, so a
  * nightly full read costs nothing and needs no card on file.
  *
- * Auth comes from the Firebase CLI account already signed in on this Mac.
+ * Auth, in order:
+ *   1. FIRESTORE_ACCESS_TOKEN (the cloud job: a short-lived token minted by
+ *      Workload Identity Federation for the read-only backup identity), or
+ *      the Firestore emulator when FIRESTORE_EMULATOR_HOST is set.
+ *   2. The Firebase CLI account already signed in on the Mac. Loaded lazily, so
+ *      the cloud job never touches firebase-tools or a home folder.
+ *
+ * FIRESTORE_EMULATOR_HOST (host:port) points every call at a local emulator
+ * instead of Google. The restore rehearsal uses it so a rehearsal never
+ * writes into a live project.
  */
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const firebaseAuth = require("firebase-tools/lib/auth.js");
-const firebaseScopes = require("firebase-tools/lib/scopes.js");
 
-export async function accessToken() {
+/** The emulator accepts this fixed bearer token as an admin caller. */
+export const EMULATOR_TOKEN = "owner";
+
+export function emulatorHost(env = process.env) {
+  const host = String(env.FIRESTORE_EMULATOR_HOST ?? "").trim();
+  return host || null;
+}
+
+/** Base URL of the Firestore REST API: Google, or the local emulator. */
+export function firestoreBase(env = process.env) {
+  const host = emulatorHost(env);
+  return host ? `http://${host}/v1` : "https://firestore.googleapis.com/v1";
+}
+
+export async function accessToken(env = process.env) {
+  if (emulatorHost(env)) return EMULATOR_TOKEN;
+  const fromEnv = String(env.FIRESTORE_ACCESS_TOKEN ?? "").trim();
+  if (fromEnv) return fromEnv;
+
+  const firebaseAuth = require("firebase-tools/lib/auth.js");
+  const firebaseScopes = require("firebase-tools/lib/scopes.js");
   const account = firebaseAuth.getGlobalDefaultAccount();
   if (!account?.tokens?.refresh_token) {
     throw new Error("Firebase CLI credentials are missing — run: firebase login");
@@ -40,8 +67,8 @@ async function api(url, token, body) {
   return res.json();
 }
 
-const root = (project) =>
-  `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents`;
+export const documentsRoot = (project) => `${firestoreBase()}/projects/${project}/databases/(default)/documents`;
+const root = documentsRoot;
 
 /**
  * Collection ids directly under a parent. Called for the database root and
@@ -70,6 +97,9 @@ async function listDocuments(project, collectionPath, token) {
   do {
     const url = new URL(`${root(project)}/${collectionPath}`);
     url.searchParams.set("pageSize", "300");
+    // A document that exists only as the parent of a subcollection is
+    // "missing": without this flag the walk would never descend into it.
+    url.searchParams.set("showMissing", "true");
     if (pageToken) url.searchParams.set("pageToken", pageToken);
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
@@ -98,7 +128,10 @@ export async function dumpFirestore(project, token) {
     for (const id of await collectionIds(parentUrl, token)) {
       const collectionPath = parentPath ? `${parentPath}/${id}` : id;
       if (parentPath) subcollections += 1;
-      const docs = await listDocuments(project, collectionPath, token);
+      const listed = await listDocuments(project, collectionPath, token);
+      // Missing parents have no createTime. They are walked for their
+      // subcollections but are not documents, so they are not stored or counted.
+      const docs = listed.filter((d) => d.createTime);
       collections[collectionPath] = docs.map((d) => ({
         name: d.name,
         fields: d.fields ?? {},
@@ -106,7 +139,7 @@ export async function dumpFirestore(project, token) {
         updateTime: d.updateTime,
       }));
       documents += docs.length;
-      for (const d of docs) {
+      for (const d of listed) {
         // d.name is the absolute resource path; the part after /documents/ is
         // what the REST API wants as a parent.
         const rel = d.name.split("/documents/")[1];
