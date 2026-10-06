@@ -91,3 +91,9 @@ Run either one by hand:
 launchctl kickstart -k gui/$(id -u)/com.anthony.church-data-backup
 launchctl kickstart -k gui/$(id -u)/com.anthony.mac-data-backup
 ```
+
+**Backup now for an Entry repair or a migration (from cutover day).** The church databases are
+then backed up in the cloud, not on this Mac. On your phone or computer: GitHub, the
+church-data-backup repository, Actions, "Cloud church backup", Run workflow, choose receipt
+**on**, Run. About 4 minutes later the LV Zion admin panel shows a fresh receipt; start the repair
+within 30 minutes. The Mac then only backs up Personal Plaud, exactly as before.

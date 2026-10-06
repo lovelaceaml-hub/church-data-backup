@@ -2,6 +2,38 @@
 
 *An untested backup is worse than none, because it makes you feel safe. This is the test.*
 
+## Cloud backup rehearsal (monthly, from the first green cloud night)
+
+`.github/workflows/restore-rehearsal.yml` runs on the 1st of each month and on demand. It never
+touches a live database and needs no write access anywhere:
+
+1. Downloads the newest verified run manifest and its files from the Drive folder
+   `church-data (cloud)` and checks every sha256 against the manifest.
+2. Starts a local Supabase stack on the runner (same Postgres major as the backup), restores the
+   app dump (`pg_restore --no-owner`), then the auth/storage data (replica mode, so no trigger
+   fires; `cron.job` rows are counted from the dump and never loaded, so no job runs), recreates
+   triggers on auth/storage tables from the manifest, and compares exact row counts per table and
+   the catalog counts (tables, functions, triggers, policies, indexes, views, cron jobs).
+3. Runs the JSON snapshot through `node scripts/restore.mjs <file> --rehearse` against the same
+   local stack, so the old format stays proven.
+4. Writes each Firestore backup into the local emulator, reads it back with the backup's own walker
+   and compares document counts per collection and every field value.
+5. Job summary with counts only; beat `church-backup-rehearsal` (35-day window).
+
+Pass = every step green, 0 real restore errors, every count equal. Dispatching with
+`self_test_mismatch` makes one expected count wrong on purpose; that run must end red.
+
+Proven before merge (2026-10-06, synthetic data only): `npm run test:pg` runs the real JSON pass,
+catalog queries, `pg_dump`, the cloud job (Drive and Firestore faked), the Drive fetch and this
+rehearsal against a throwaway local Postgres 16 cluster: 9 tables, 11 rows, 2 functions, 1 trigger,
+1 policy, 2 cron jobs (counted, none loaded), 1 auth-table trigger, 0 real restore errors (1 benign:
+`schema "public" already exists`); the deliberate mismatch turned it red. The Supabase stack and
+the Firestore emulator themselves run only in GitHub Actions; record the first real run here.
+
+The Firestore restore path of `restore.mjs` was broken from 2026-08-10 until 2026-10-06 (it sent
+`Bearer [object Promise]`); fixed and covered by `test/restore-firestore-token.test.mjs`. With
+`FIRESTORE_EMULATOR_HOST` set it writes to the local emulator only.
+
 ## October 2, 2026 — PASSED — Mac data backup, first real run and rehearsals
 
 The first real run of `com.anthony.mac-data-backup` (started by hand under launchd at 11:55 AM,
