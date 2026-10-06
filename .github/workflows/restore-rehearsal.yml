@@ -1,0 +1,107 @@
+# Monthly restore rehearsal of the cloud church backup. Never touches a live
+# database: Postgres is restored into a local Supabase stack on the runner and
+# Firestore into the local emulator. The job summary shows counts only.
+# How it works: scripts/rehearse-cloud.mjs, scripts/rehearse-firestore.mjs,
+# docs/RESTORE-REHEARSAL.md.
+name: Restore rehearsal
+
+on:
+  schedule:
+    - cron: "41 11 1 * *" # the 1st of each month, 4:41 AM Pacific daylight time
+  workflow_dispatch:
+    inputs:
+      self_test_mismatch:
+        description: "Prove the check bites: one expected count is off by one, so this run must end red"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: church-restore-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      WORK: ${{ runner.temp }}/rehearsal
+      STACK: ${{ runner.temp }}/stack
+      # The local Supabase stack's fixed development credentials (not secrets).
+      DB_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
+      ADMIN_URL: postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres
+      OPS_BEAT_URL: ${{ secrets.OPS_BEAT_URL }}
+      OPS_TOKEN_CLOUD: ${{ secrets.OPS_TOKEN_CLOUD }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Beat start
+        run: node scripts/ops-beat.mjs church-backup-rehearsal start
+
+      - name: Fetch the newest backup from Drive and check every sha256
+        env:
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ vars.GDRIVE_FOLDER_ID }}
+        run: node scripts/rehearse-cloud.mjs fetch --out "$WORK"
+
+      - uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3.0.1
+        with:
+          version: 2.119.0
+
+      - name: Start a local Supabase stack (same Postgres major as the backup)
+        run: |
+          mkdir -p "$STACK" && cd "$STACK"
+          supabase init
+          major="$(node -e 'const m=require(process.argv[1]); console.log(Object.values(m.counts.postgres)[0].catalog.serverMajor)' "$WORK/manifest.json")"
+          sed -i "s/^major_version = .*/major_version = ${major}/" supabase/config.toml
+          supabase start -x studio,imgproxy,edge-runtime,logflare,vector,supavisor,realtime,postgres-meta
+
+      - name: "Postgres, restore both dumps and compare every count"
+        run: |
+          node scripts/rehearse-cloud.mjs postgres --dir "$WORK" --db-url "$DB_URL" --admin-url "$ADMIN_URL" ${{ inputs.self_test_mismatch && '--self-test-mismatch' || '' }}
+
+      - name: "JSON snapshot, the old restore path still matches"
+        if: ${{ !cancelled() }}
+        run: node scripts/rehearse-cloud.mjs json --dir "$WORK" --db-url "$DB_URL"
+
+      - name: "Firestore, write into the local emulator, read back, compare"
+        if: ${{ !cancelled() }}
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64}"
+          export PATH="${JAVA_HOME}/bin:${PATH}"
+          printf '%s\n' '{"emulators":{"firestore":{"host":"127.0.0.1","port":8085},"ui":{"enabled":false},"singleProjectMode":true}}' > "$RUNNER_TEMP/firebase.json"
+          npx firebase emulators:exec --config "$RUNNER_TEMP/firebase.json" --only firestore --project demo-church-rehearsal \
+            "node $GITHUB_WORKSPACE/scripts/rehearse-firestore.mjs --dir $WORK"
+
+      - name: Report (counts only) and beat
+        if: ${{ always() }}
+        run: node scripts/rehearse-cloud.mjs report --dir "$WORK" --status "${{ job.status }}"
+
+      - name: Alert on failure
+        if: ${{ failure() }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          if [ -n "${NTFY_TOPIC}" ]; then
+            curl -fsS -m 20 -d "Church restore rehearsal failed (run ${GITHUB_RUN_ID})" "https://ntfy.sh/${NTFY_TOPIC}" > /dev/null || true
+          fi
+
+      - name: Remove the restored data
+        if: ${{ always() }}
+        run: |
+          rm -rf "$WORK"
+          if [ -d "$STACK" ]; then (cd "$STACK" && supabase stop --no-backup) || true; fi

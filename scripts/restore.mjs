@@ -184,7 +184,10 @@ async function restoreFirestore() {
 async function restorePostgres() {
   const url = process.env.RESTORE_DB_URL;
   if (!url) die("Set RESTORE_DB_URL to the target database. Never point it at a live database for a rehearsal.");
-  if (hostStyle(url) !== "pooler") die("Use the Session pooler connection string.");
+  // A local rehearsal stack (the cloud rehearsal's Supabase on the runner) is
+  // allowed as is; anything remote must be the Session pooler string.
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname);
+  if (!local && hostStyle(url) !== "pooler") die("Use the Session pooler connection string.");
 
   const sql = connect(url);
   try {
