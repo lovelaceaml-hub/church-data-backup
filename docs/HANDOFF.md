@@ -1,5 +1,63 @@
 # Church Data Backup handoff
 
+## Cloud church backup (GitHub Actions), built 2026-10-06, in shadow until cutover
+
+The church databases move off the Mac (spec: Phase 2 plan P2-B, sections A, B, C, F, G).
+Personal Plaud stays on the Mac church job, with exactly today's destination and behavior.
+
+| Piece | Where | What it does |
+|---|---|---|
+| Nightly backup | `.github/workflows/cloud-backup.yml` (10:23 UTC = 3:23 AM PDT), `scripts/cloud-backup.mjs` | 4 Firestore databases (keyless, read-only identity) + Supabase `lv-preaching` (JSON snapshot, `pg_dump` app schemas with data, `pg_dump` auth/storage/cron data only) to the app-created Drive folder `church-data (cloud)`; each file verified against Drive's size, md5 and sha256; manifest last; retention 14 daily, 8 weekly, 12 monthly, 14 on-demand (trash only, green nights only); folder sharing check; receipt when `RECEIPT=on`; beat `church-cloud-backup` |
+| Drive by API | `scripts/drive-api.mjs` | `drive.file` refresh token (one OAuth client, shared with browser-shield); resumable chunked upload; never deletes, only trashes |
+| Postgres dumps | `scripts/pgdump.mjs` | `docker run postgres:17`; schema lists from the catalog each night; the Mother's Love row rule is `shouldSkipTableRows`; fails red on a custom role or a pg_dump older than the server; records catalog counts and triggers on auth/storage tables in the manifest |
+| Restore rehearsal | `.github/workflows/restore-rehearsal.yml` (monthly, 1st, 11:41 UTC), `scripts/rehearse-cloud.mjs`, `scripts/rehearse-firestore.mjs` | newest manifest from Drive (sha256 checked), both dumps into a local Supabase stack, the JSON snapshot through `restore.mjs`, Firestore into the local emulator; counts only; beat `church-backup-rehearsal` |
+| Firestore identity | `ops/cloud-shell/backup-reader-wif.sh` | SA `church-backup-reader@lv-zion-duties` (`roles/datastore.viewer` on the 4 projects), WIF pool `github` (shared), provider `church-data-backup` limited to this repo on `refs/heads/main` |
+| Consent helper | `scripts/oauth-consent.mjs` | one loopback sign-in on the Mac; writes the Drive secrets into GitHub for church-data-backup and browser-shield through `gh secret set` stdin, printing none |
+
+Repository secrets: `SUPABASE_DB_URL_PREACHING` (Session pooler, port 5432), `GDRIVE_CLIENT_ID`, `GDRIVE_CLIENT_SECRET`, `GDRIVE_REFRESH_TOKEN`, `LV_ZION_BACKUP_RECEIPT_ENDPOINT`, `LV_ZION_BACKUP_RECEIPT_SECRET`, `OPS_BEAT_URL`, `OPS_TOKEN_CLOUD`, `NTFY_TOPIC` (optional), later `SUPABASE_DB_URL_LVZION` (the new LV Zion app; skipped until set). Repository variables: `GCP_WIF_PROVIDER`, `GCP_BACKUP_SA`, `GDRIVE_FOLDER_ID`, `GDRIVE_OWNER_EMAIL` (optional, makes the sharing check name the owner), `CLOUD_BACKUP_RECEIPT` (`off` during shadow nights, `on` from cutover).
+
+Plain files, by Anthony's decision of 2026-10-02. Compensating controls: the folder sharing check fails the run if the folder gains any permission besides its owner; `drive.file` lets the token touch only files this app created; nothing goes to GitHub artifacts, caches or logs except counts. Plaintext exists only in a mode-700 temp folder on the runner during the job.
+
+### Backup now (replaces `launchctl kickstart` for the receipt)
+
+An Entry repair or a production migration needs a receipt less than 30 minutes old. From cutover:
+
+- GitHub (web or mobile app): repository church-data-backup, Actions, "Cloud church backup", Run workflow, receipt **on**, Run.
+- Or from a terminal: `gh workflow run cloud-backup.yml -R lovelaceaml-hub/church-data-backup -f receipt=on`
+
+The receipt reaches the LV Zion app about 4 minutes later (the admin panel's "Refresh receipt status" shows it). Start the repair or migration within 30 minutes. On-demand runs are tagged `adhoc`, so they never push a nightly, weekly or monthly copy out of retention. Until cutover, the Mac job still sends the receipt and `launchctl kickstart -k gui/$(id -u)/com.anthony.church-data-backup` still works.
+
+### Mac church job: plaud-only mode
+
+`scripts/backup.mjs` reads `CHURCH_BACKUP_SOURCES` or `config.local.json` at the repository root (gitignored, so `git pull` and `scripts/install.sh` never reset it):
+
+- `all` (default, today): Firestore + Supabase + Personal Plaud, receipt from the Mac.
+- `plaud-only` (from cutover day): Personal Plaud only, to the same `~/Backups/church-data` and Drive `Automation/Backups/church-data`, same rotation, ledger and offsite sync. Firestore and Supabase are skipped with one log line, and the Mac sends no receipt (the cloud job does). An unknown value backs up everything and turns the night red.
+
+Cutover (lead runs, exact commands in the lane's MAC-STEPS file): after 3 to 4 green shadow nights, set `CLOUD_BACKUP_RECEIPT=on`, prove one on-demand receipt, then `printf '{"sources":"plaud-only"}\n' > config.local.json` on the Mac. Rollback: delete `config.local.json` (the next night backs up everything again) and set `CLOUD_BACKUP_RECEIPT=off`.
+
+### Commands
+
+```bash
+npm run cloud:dry          # read and count only (needs the cloud secrets in the environment)
+npm run test:pg            # opt-in end-to-end test against a throwaway local Postgres (PG_LOCAL_BIN)
+gh workflow run cloud-backup.yml -R lovelaceaml-hub/church-data-backup -f dry_run=true
+gh workflow run restore-rehearsal.yml -R lovelaceaml-hub/church-data-backup
+gh workflow run restore-rehearsal.yml -R lovelaceaml-hub/church-data-backup -f self_test_mismatch=true   # must end red
+```
+
+### Rollback
+
+Disable the workflow (`gh workflow disable cloud-backup.yml`); the Mac job in `all` mode is unchanged and still sends the receipt. Copies already in Drive stay (trash only). Remove the identity with `gcloud iam service-accounts delete church-backup-reader@lv-zion-duties.iam.gserviceaccount.com` and the provider with `gcloud iam workload-identity-pools providers delete church-data-backup --workload-identity-pool github --location global --project lv-zion-duties` (leave the shared pool). Revoke the Drive app at myaccount.google.com/permissions (this also stops browser-shield's archive).
+
+### Known limits
+
+- `pg_dump` cannot capture roles without superuser; the run records "no custom roles" and fails red if one appears.
+- Triggers on `auth`/`storage` tables are in neither dump; their definitions are in the manifest and the rehearsal recreates them.
+- The rehearsal never loads `cron.job` rows (they would run); it counts them from the dump.
+- An `--overwrite-live` restore and a restore into a real Supabase project are not rehearsed (spec C).
+- `lv-zion-service` is not backed up (open question 8 in the spec).
+
 ## Current state (2026-10-02)
 
 Two nightly LaunchAgents run from `/Users/anthony/Projects/church-data-backup` (branch `main`):
@@ -36,6 +94,7 @@ npm run mac:verify -- --offsite 3
 npm run mac:restore -- --rehearse <snapshot>           # rehearsal folder only
 npm run mac:restore -- --clean-rehearsal
 launchctl kickstart -k gui/$(id -u)/com.anthony.mac-data-backup
+# church receipt run: the Cloud church backup workflow from cutover (see "Backup now" above)
 ```
 
 Settings (environment): `MAC_BACKUP_UPLOAD_BUDGET_MB` (4096), `MAC_BACKUP_MIN_FREE_GB` (25), `MAC_BACKUP_HARD_FLOOR_GB` (12), `MAC_BACKUP_SET_TIMEOUT_MS` (30 min), `MAC_BACKUP_OFFSITE_TIMEOUT_MS` (60 min), `MAC_BACKUP_LOCK_WAIT_SECONDS` (3600), `MAC_BACKUP_DEADLINE` (07:30 local), `MAC_BACKUP_VERIFY_SLICE` (12), `MAC_BACKUP_REVERIFY_MAX_BYTES` (2 GiB), `MAC_BACKUP_DEEP_MAX_GB` (100), `MAC_BACKUP_ENABLE` (answer gates for one run). Paths for tests: `MAC_BACKUP_DIR`, `MAC_BACKUP_HOME`, `MAC_BACKUP_OFFSITE_ROOT`, `MAC_BACKUP_PERSONAL_OFFSITE`, `MAC_BACKUP_WORK_OFFSITE`, `MAC_BACKUP_HEARTBEAT`, `MAC_BACKUP_LOCK_FILE`. `MAC_BACKUP_TEST_*` hooks work only with a synthetic `MAC_BACKUP_HOME`.

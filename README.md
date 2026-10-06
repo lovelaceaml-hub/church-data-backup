@@ -20,6 +20,18 @@ back from Drive and checked before anything older is removed.
 | On this Mac | `/Users/anthony/Backups/church-data/` and `/Users/anthony/Backups/mac-data/` |
 | Runs by itself | 3:30 AM (church) and 4:30 AM (Mac), nothing to open |
 
+## Cloud church backup (in shadow until cutover)
+
+From cutover day the church databases (four Firestore apps and the LV Zion Supabase database) are
+backed up every night by GitHub Actions, with no Mac involved: `.github/workflows/cloud-backup.yml`
+writes plain files into the Drive folder `church-data (cloud)` and checks each one against Google's
+own checksums. A monthly restore rehearsal (`.github/workflows/restore-rehearsal.yml`) proves the
+copies restore. The Mac church job then backs up only Personal Plaud, to the same place as today.
+
+**Backup now** (before an Entry repair or a production migration): GitHub, Actions, "Cloud church
+backup", Run workflow, receipt **on**. Or `gh workflow run cloud-backup.yml -R
+lovelaceaml-hub/church-data-backup -f receipt=on`. Details: [docs/HANDOFF.md](docs/HANDOFF.md).
+
 ## Status
 
 **Church backup: live since July 2026**, six sources, verified nightly. Plain copies since

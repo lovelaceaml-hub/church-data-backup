@@ -27,3 +27,5 @@ node_modules/
 /*.tar
 /*.tar.gz
 /*.git.json.gz
+# Local, per-Mac settings (for example {"sources": "plaud-only"}); never committed.
+/config.local.json
