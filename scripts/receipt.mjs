@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { isChurchBackupName, keychain } from "./lib.mjs";
+import { isChurchBackupName, keychain } from "./common.mjs";
 
 export const RECEIPT_FORMAT = "lv-zion-backup-receipt";
 // Kept at 1 deliberately. The completion review predicted that the receipt
@@ -236,12 +236,20 @@ export function createReceipt({
   return receipt;
 }
 
-function readReceiptSettings(keychainReader) {
+/** Environment names the cloud job uses (GitHub Actions secrets). */
+export const RECEIPT_ENDPOINT_ENV = "LV_ZION_BACKUP_RECEIPT_ENDPOINT";
+export const RECEIPT_SECRET_ENV = "LV_ZION_BACKUP_RECEIPT_SECRET";
+
+function readReceiptSettings(keychainReader, env = {}) {
   let endpoint;
   let secret;
+  const envEndpoint = String(env[RECEIPT_ENDPOINT_ENV] ?? "").trim();
+  const envSecret = String(env[RECEIPT_SECRET_ENV] ?? "").trim();
   try {
-    endpoint = String(keychainReader(RECEIPT_ENDPOINT_SERVICE) ?? "").trim();
-    secret = String(keychainReader(RECEIPT_SECRET_SERVICE) ?? "").trim();
+    // The cloud job has no Keychain: both values come from its secrets. On the
+    // Mac neither variable is set and the Keychain is read as before.
+    endpoint = envEndpoint || String(keychainReader(RECEIPT_ENDPOINT_SERVICE) ?? "").trim();
+    secret = envSecret || String(keychainReader(RECEIPT_SECRET_SERVICE) ?? "").trim();
   } catch {
     return { ok: false, reason: "keychain_unavailable" };
   }
@@ -272,6 +280,7 @@ export async function publishReceipt(
   receipt,
   {
     keychainReader = keychain,
+    env = process.env,
     fetchImpl = fetch,
     attempts = DEFAULT_ATTEMPTS,
     delayMs = DEFAULT_RETRY_DELAY_MS,
@@ -285,7 +294,7 @@ export async function publishReceipt(
     return { ok: false, attempts: 0, reason: "invalid_receipt" };
   }
 
-  const settings = readReceiptSettings(keychainReader);
+  const settings = readReceiptSettings(keychainReader, env);
   if (!settings.ok) return { ok: false, attempts: 0, reason: settings.reason };
 
   const tries = Number.isSafeInteger(attempts) && attempts > 0 ? attempts : DEFAULT_ATTEMPTS;

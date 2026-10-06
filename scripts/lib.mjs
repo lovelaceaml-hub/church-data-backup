@@ -19,6 +19,8 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 
+import { isChurchBackupName, keychain } from "./common.mjs";
+
 export const HOME = os.homedir();
 export const BACKUP_DIR = process.env.CHURCH_BACKUP_DIR ?? path.join(HOME, "Backups", "church-data");
 const STORAGE_CONFIG = process.env.ANTHONY_STORAGE_CONFIG ?? path.join(HOME, "Projects", "docs", "STORAGE-PATHS.json");
@@ -222,21 +224,11 @@ export function rehearsalColumnNames(sourceName, rows, ddlColumns = []) {
 
 /** The passphrase env var name. Named, so it never lands on a command line. */
 const PASS_ENV = "CHURCH_BACKUP_PASSPHRASE";
-const KEYCHAIN_ACCOUNT = process.env.USER || os.userInfo().username;
 
 // ---------------------------------------------------------------- credentials
 
-/** Read one secret from the macOS Keychain. Returns "" when absent. */
-export function keychain(service, exec = execFileSync) {
-  try {
-    return exec("/usr/bin/security", ["find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-s", service, "-w"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    return "";
-  }
-}
+// keychain() lives in scripts/common.mjs (portable, shared with the cloud job).
+export { keychain };
 
 export const PASSPHRASE_SERVICE = "church-backup-passphrase";
 
@@ -381,14 +373,8 @@ export function writePlainTo(finalPath, data) {
   }
 }
 
-/**
- * The church job's backup files: plain `.json` and `.sqlite` since
- * 2026-10-02, and the older encrypted `.json.enc` and `.sqlite.enc`. Hidden
- * files (the ledger, the lock) never count.
- */
-export function isChurchBackupName(name) {
-  return !name.startsWith(".") && /\.(json|sqlite)(\.enc)?$/.test(name);
-}
+// isChurchBackupName() lives in scripts/common.mjs (portable, shared with the cloud job).
+export { isChurchBackupName };
 
 /**
  * Read a church backup file: plain files as they are; the older .enc files

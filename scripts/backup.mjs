@@ -5,6 +5,14 @@
  *   node scripts/backup.mjs            # take the backup
  *   node scripts/backup.mjs --dry-run  # connect, count, write nothing
  *
+ * Which sources (CHURCH_BACKUP_SOURCES, or "sources" in config.local.json at
+ * the repository root; see scripts/sources.mjs):
+ *   all         Firestore + Supabase + Personal Plaud (default)
+ *   plaud-only  Personal Plaud only. From cutover day the cloud job
+ *               (scripts/cloud-backup.mjs, GitHub Actions) backs up Firestore
+ *               and Supabase and sends the LV Zion receipt. Personal Plaud
+ *               keeps its exact destination and behavior.
+ *
  * Design notes worth keeping:
  *
  *   - One source failing must not lose the others. Each source is attempted
@@ -13,7 +21,8 @@
  *   - Every run writes a heartbeat, success or failure, so the Watchman
  *     notices a missed night. The old Family Budget backup did not do this,
  *     and that is exactly why nobody noticed it skip July 23 2026.
- *   - Nothing unencrypted is ever written to disk.
+ *   - Copies are plain files since 2026-10-02 (Anthony's decision); older
+ *     .enc copies still open with the Keychain key.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -36,6 +45,7 @@ import {
   writePlainTo,
 } from "./lib.mjs";
 import { accessToken, dumpFirestore } from "./firestore.mjs";
+import { FIRESTORE_PROJECTS, resolveMacSourceMode } from "./sources.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
 import { dumpSqlite } from "./sqlite.mjs";
 import {
@@ -64,12 +74,13 @@ if (process.env.CHURCH_BACKUP_TEST_CRASH === "rejection") {
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
 
-const FIRESTORE_PROJECTS = [
-  { project: "lv-zion-duties", app: "Worship duties + New Song" },
-  { project: "lv-wm-prayer", app: "Morning Prayer Gathering" },
-  { project: "lvz-rooms", app: "Study Rooms" },
-  { project: "lvz-tours-2026", app: "Exhibition Tours" },
-];
+// FIRESTORE_PROJECTS lives in scripts/sources.mjs, shared with the cloud job.
+
+const SOURCE_MODE = resolveMacSourceMode({
+  configPath: fileURLToPath(new URL("../config.local.json", import.meta.url)),
+  readFile: fs.readFileSync,
+});
+const PLAUD_ONLY = SOURCE_MODE.mode === "plaud-only";
 
 /**
  * Each Supabase database and where its connection string lives in the Keychain.
@@ -293,8 +304,16 @@ console.log(`Church data backup — ${now.toLocaleString()}${DRY_RUN ? "  [DRY R
 // readable with the Keychain key through verify and restore.
 if (!DRY_RUN) ensureBackupDir();
 
-await backupFirestore(date);
-await backupSupabase(date);
+if (SOURCE_MODE.error) {
+  failures.push(`config: ${SOURCE_MODE.error} (backing up all sources)`);
+  console.log(`  !! config: ${SOURCE_MODE.error}; backing up all sources`);
+}
+if (PLAUD_ONLY) {
+  console.log("  -- Firestore and Supabase skipped (plaud-only): the cloud job backs them up");
+} else {
+  await backupFirestore(date);
+  await backupSupabase(date);
+}
 await backupSqlite(date);
 
 if (!DRY_RUN) {
@@ -353,7 +372,11 @@ if (!DRY_RUN) {
     }
 
     const allSourcesComplete = failures.length === 0 && pending.length === 0;
-    if (!isCompleteVerifiedRun({ sourceBackup: preachingBackup, allSourcesComplete, offsite })) {
+    if (PLAUD_ONLY) {
+      // The cloud job sends the receipt from cutover day; this job no longer
+      // has a Supabase snapshot to vouch for.
+      receiptStatus = "not sent (plaud-only: the cloud job sends it)";
+    } else if (!isCompleteVerifiedRun({ sourceBackup: preachingBackup, allSourcesComplete, offsite })) {
       receiptStatus =
         offsite?.ok === true && Number.isSafeInteger(offsite.pending) && offsite.pending > 0
           ? `not emitted (offsite verification catching up, ${offsite.pending} file(s) still unread)`
@@ -417,6 +440,7 @@ const ok = results.filter((r) => r.ok).length;
 const total = results.length;
 
 const parts = [`${ok}/${total} sources backed up`];
+if (PLAUD_ONLY) parts.push("plaud-only (Firestore and Supabase by the cloud job)");
 if (pending.length) parts.push(`${pending.length} awaiting setup (${pending.join(", ")})`);
 if (failures.length) parts.push(`FAILED: ${failures.join("; ")}`);
 if (offsite?.ledgerCorrupt) parts.push("offsite ledger unparseable (treated as empty)");
