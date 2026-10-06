@@ -11,7 +11,11 @@ data/
 .env.*
 node_modules/
 .DS_Store
-.claude/
+# .claude/ stays local except the cloud session policy (rendered by claude-config).
+.claude/*
+!.claude/rules/
+.claude/rules/*
+!.claude/rules/anthony-policy.md
 # Plain backups (no encryption since 2026-10-02) must never land here either.
 # Anchored to the repository root so test fixtures and source files stay visible.
 /daily-*
