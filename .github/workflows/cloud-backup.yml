@@ -1,0 +1,99 @@
+# Cloud church backup: the four Firestore databases and the Supabase
+# databases, to the app-created Drive folder, verified by checksum.
+# What it does and why: scripts/cloud-backup.mjs and docs/HANDOFF.md.
+#
+# "Backup now" (for an Entry repair or a production migration): Actions,
+# "Cloud church backup", Run workflow, receipt "on". The receipt reaches the
+# LV Zion app about 4 minutes later and is good for 30 minutes.
+name: Cloud church backup
+
+on:
+  schedule:
+    - cron: "23 10 * * *" # 3:23 AM Pacific daylight time, 2:23 AM standard time
+  workflow_dispatch:
+    inputs:
+      receipt:
+        description: "Send the LV Zion backup receipt (choose on before an Entry repair or a production migration)"
+        type: choice
+        options: ["default", "on", "off"]
+        default: "default"
+      dry_run:
+        description: "Read and count only: no files, no uploads, no receipt"
+        type: boolean
+        default: false
+      bootstrap:
+        description: "First run only: create the Drive folder, prove one upload, print the folder id"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write # Workload Identity Federation for the read-only Firestore identity
+
+concurrency:
+  group: church-cloud-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          package-manager-cache: false # no caches for this job
+
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Firestore identity (keyless, read-only)
+        id: gcp
+        if: ${{ !inputs.bootstrap }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_BACKUP_SA }}
+          token_format: access_token
+          access_token_lifetime: 1800s
+          access_token_scopes: https://www.googleapis.com/auth/datastore
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Back up
+        env:
+          FIRESTORE_ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_FOLDER_ID: ${{ vars.GDRIVE_FOLDER_ID }}
+          GDRIVE_OWNER_EMAIL: ${{ vars.GDRIVE_OWNER_EMAIL }}
+          SUPABASE_DB_URL_PREACHING: ${{ secrets.SUPABASE_DB_URL_PREACHING }}
+          SUPABASE_DB_URL_LVZION: ${{ secrets.SUPABASE_DB_URL_LVZION }}
+          LV_ZION_BACKUP_RECEIPT_ENDPOINT: ${{ secrets.LV_ZION_BACKUP_RECEIPT_ENDPOINT }}
+          LV_ZION_BACKUP_RECEIPT_SECRET: ${{ secrets.LV_ZION_BACKUP_RECEIPT_SECRET }}
+          OPS_BEAT_URL: ${{ secrets.OPS_BEAT_URL }}
+          OPS_TOKEN_CLOUD: ${{ secrets.OPS_TOKEN_CLOUD }}
+          # A dispatch choice wins; otherwise the repository variable (off until cutover).
+          RECEIPT: ${{ (github.event_name == 'workflow_dispatch' && inputs.receipt != 'default') && inputs.receipt || vars.CLOUD_BACKUP_RECEIPT || 'off' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+          BOOTSTRAP: ${{ inputs.bootstrap && '1' || '' }}
+        run: node scripts/cloud-backup.mjs
+
+      - name: Alert on failure
+        if: ${{ failure() }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          OPS_BEAT_URL: ${{ secrets.OPS_BEAT_URL }}
+          OPS_TOKEN_CLOUD: ${{ secrets.OPS_TOKEN_CLOUD }}
+        run: |
+          node scripts/ops-beat.mjs church-cloud-backup fail "workflow failed" || true
+          if [ -n "${NTFY_TOPIC}" ]; then
+            curl -fsS -m 20 -d "Cloud church backup failed (run ${GITHUB_RUN_ID})" "https://ntfy.sh/${NTFY_TOPIC}" > /dev/null || true
+          else
+            echo "NTFY_TOPIC not set; GitHub's failure email is the alert"
+          fi

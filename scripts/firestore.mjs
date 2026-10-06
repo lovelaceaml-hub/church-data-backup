@@ -53,8 +53,8 @@ export async function accessToken(env = process.env) {
   return refreshed.access_token;
 }
 
-async function api(url, token, body) {
-  const res = await fetch(url, {
+async function api(url, token, body, fetchImpl = fetch) {
+  const res = await fetchImpl(url, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -79,19 +79,19 @@ const root = documentsRoot;
  * about today's code, and a backup that quietly stops being complete the first
  * time someone nests a write is worse than one that is slightly slower.
  */
-async function collectionIds(parentUrl, token) {
+async function collectionIds(parentUrl, token, fetchImpl = fetch) {
   const ids = [];
   let pageToken;
   do {
     const body = { pageSize: 100, ...(pageToken ? { pageToken } : {}) };
-    const page = await api(`${parentUrl}:listCollectionIds`, token, body);
+    const page = await api(`${parentUrl}:listCollectionIds`, token, body, fetchImpl);
     ids.push(...(page.collectionIds ?? []));
     pageToken = page.nextPageToken;
   } while (pageToken);
   return ids;
 }
 
-async function listDocuments(project, collectionPath, token) {
+async function listDocuments(project, collectionPath, token, fetchImpl = fetch) {
   const docs = [];
   let pageToken;
   do {
@@ -101,7 +101,7 @@ async function listDocuments(project, collectionPath, token) {
     // "missing": without this flag the walk would never descend into it.
     url.searchParams.set("showMissing", "true");
     if (pageToken) url.searchParams.set("pageToken", pageToken);
-    const res = await fetch(url, {
+    const res = await fetchImpl(url, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(60_000),
     });
@@ -118,17 +118,17 @@ async function listDocuments(project, collectionPath, token) {
  * in Firestore's own typed-value wire format, which is what the import side
  * expects — no lossy conversion to plain JSON and back.
  */
-export async function dumpFirestore(project, token) {
+export async function dumpFirestore(project, token, { fetchImpl = fetch } = {}) {
   const collections = {};
   let documents = 0;
   let subcollections = 0;
 
   const walk = async (parentPath) => {
     const parentUrl = parentPath ? `${root(project)}/${parentPath}` : root(project);
-    for (const id of await collectionIds(parentUrl, token)) {
+    for (const id of await collectionIds(parentUrl, token, fetchImpl)) {
       const collectionPath = parentPath ? `${parentPath}/${id}` : id;
       if (parentPath) subcollections += 1;
-      const listed = await listDocuments(project, collectionPath, token);
+      const listed = await listDocuments(project, collectionPath, token, fetchImpl);
       // Missing parents have no createTime. They are walked for their
       // subcollections but are not documents, so they are not stored or counted.
       const docs = listed.filter((d) => d.createTime);
