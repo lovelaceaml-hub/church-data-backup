@@ -27,7 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BACKUP_DIR, readBackupFile, rehearsalColumnNames, rehearsalTableName } from "./lib.mjs";
-import { accessToken } from "./firestore.mjs";
+import { accessToken, documentsRoot, emulatorHost } from "./firestore.mjs";
 import { connect, hostStyle } from "./supabase.mjs";
 import { inspectSqliteBuffer } from "./sqlite.mjs";
 
@@ -76,9 +76,7 @@ const PREFIX = `rehearsal_${stamp}_`;
 // ------------------------------------------------------------------- Firestore
 
 async function firestoreWrite(project, token, collection, docId, fields) {
-  const url = new URL(
-    `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/${collection}`
-  );
+  const url = new URL(`${documentsRoot(project)}/${collection}`);
   url.searchParams.set("documentId", docId);
   const res = await fetch(url, {
     method: "POST",
@@ -90,7 +88,7 @@ async function firestoreWrite(project, token, collection, docId, fields) {
 }
 
 async function firestoreDelete(project, token, docPath) {
-  const res = await fetch(`https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/${docPath}`, {
+  const res = await fetch(`${documentsRoot(project)}/${docPath}`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(30_000),
@@ -100,9 +98,7 @@ async function firestoreDelete(project, token, docPath) {
 
 /** Is there anything left in this collection? Used to make cleanup exhaustive. */
 async function hasAny(project, token, collection) {
-  const url = new URL(
-    `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/${collection}`
-  );
+  const url = new URL(`${documentsRoot(project)}/${collection}`);
   url.searchParams.set("pageSize", "1");
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   return ((await res.json()).documents ?? []).length > 0;
@@ -110,7 +106,7 @@ async function hasAny(project, token, collection) {
 
 async function listRehearsal(project, token) {
   const res = await fetch(
-    `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents:listCollectionIds`,
+    `${documentsRoot(project)}:listCollectionIds`,
     {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
@@ -122,8 +118,11 @@ async function listRehearsal(project, token) {
 }
 
 async function restoreFirestore() {
-  const token = accessToken();
+  // accessToken() is async (since 2026-08-10). Without the await every request
+  // carried "Bearer [object Promise]" and failed with 401.
+  const token = await accessToken();
   const project = snapshot.project;
+  if (emulatorHost()) console.log(`  target: Firestore emulator at ${emulatorHost()} (no live project is touched)`);
 
   if (clean) {
     const stale = await listRehearsal(project, token);
@@ -135,9 +134,7 @@ async function restoreFirestore() {
       // means stray rehearsal data sitting in a live project.
       let pageToken;
       do {
-        const url = new URL(
-          `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/${col}`
-        );
+        const url = new URL(`${documentsRoot(project)}/${col}`);
         url.searchParams.set("pageSize", "300");
         if (pageToken) url.searchParams.set("pageToken", pageToken);
         const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
