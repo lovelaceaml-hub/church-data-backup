@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  allSourcesCompleteForReceipt,
   createReceipt,
   isCompleteVerifiedRun,
   publishReceipt,
@@ -250,4 +251,60 @@ test("publisher rejects an invalid receipt before reading or sending credentials
   assert.deepEqual(result, { ok: false, attempts: 0, reason: "invalid_receipt" });
   assert.equal(keychainCalls, 0);
   assert.equal(fetchCalls, 0);
+});
+
+test("a pending or failing non-gating source never withholds the Preaching receipt", () => {
+  const gating = [
+    { name: "lv-zion-duties", state: "ok" },
+    { name: "supabase-preaching", state: "ok" },
+    { name: "personal-plaud", state: "ok" },
+  ];
+  // The new LV Zion App database is backed up but does not gate the receipt.
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: [...gating, { name: "supabase-lv-zion-app", state: "pending" }],
+      failures: [],
+    }),
+    true,
+  );
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: [...gating, { name: "supabase-lv-zion-app", state: "fail" }],
+      failures: ["supabase-lv-zion-app: ECONNREFUSED: paused project"],
+    }),
+    true,
+  );
+  // A gating source that is pending or failing still blocks the receipt.
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: [...gating.slice(0, 2), { name: "personal-plaud", state: "pending" }],
+      failures: [],
+    }),
+    false,
+  );
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: [...gating.slice(0, 2), { name: "personal-plaud", state: "fail" }],
+      failures: ["personal-plaud: database file not found"],
+    }),
+    false,
+  );
+  // Failures that belong to no source (weekly promotion, offsite) still block it.
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: gating,
+      failures: ["weekly promotion supabase-preaching: EACCES"],
+    }),
+    false,
+  );
+  // The non-gating set can be widened or emptied explicitly.
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: [...gating, { name: "supabase-lv-zion-app", state: "pending" }],
+      failures: [],
+      nonGating: new Set(),
+    }),
+    false,
+  );
+  assert.equal(allSourcesCompleteForReceipt({ results: null, failures: [] }), false);
 });

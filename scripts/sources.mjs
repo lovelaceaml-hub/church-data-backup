@@ -29,6 +29,7 @@ export const CLOUD_POSTGRES_SOURCES = [
   },
   {
     name: "supabase-lvzion",
+    ref: "xccetvzppouwrlsmiapt", // project lv-zion-app, created 2026-10-07 (LV Zion App plan, Section 1)
     app: "New LV Zion app",
     env: "SUPABASE_DB_URL_LVZION",
     required: false,

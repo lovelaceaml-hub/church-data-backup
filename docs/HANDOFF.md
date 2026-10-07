@@ -57,6 +57,9 @@ Disable the workflow (`gh workflow disable cloud-backup.yml`); the Mac job in `a
 - The rehearsal never loads `cron.job` rows (they would run); it counts them from the dump.
 - An `--overwrite-live` restore and a restore into a real Supabase project are not rehearsed (spec C).
 - `lv-zion-service` is not backed up (open question 8 in the spec).
+## 2026-10-07: seventh church source, the new LV Zion App database
+
+`scripts/backup.mjs` now lists `supabase-lv-zion-app` (Supabase project `lv-zion-app`, ref `xccetvzppouwrlsmiapt`, Keychain entry `church-backup-db-url-lv-zion-app`, session pooler string). Added by Section 1 of the LV Zion App first-release plan (`/Users/anthony/LV Zion App/docs/PLAN-FIRST-RELEASE.md`). The receipt logic is unchanged: it still keys on `supabase-preaching`. Expect the nightly heartbeat to read 7 of 7 from the night of October 7 onward. The cloud job's optional source `supabase-lvzion` now carries the same project ref; its GitHub secret `SUPABASE_DB_URL_LVZION` is still unset (the cloud job skips the source with a log line until the cloud-backup lane or Anthony sets it from the Keychain item, never pasted).
 
 ## Current state (2026-10-02)
 

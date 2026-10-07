@@ -34,7 +34,7 @@ lovelaceaml-hub/church-data-backup -f receipt=on`. Details: [docs/HANDOFF.md](do
 
 ## Status
 
-**Church backup: live since July 2026**, six sources, verified nightly. Plain copies since
+**Church backup: live since July 2026**, seven sources, verified nightly. Plain copies since
 October 2, 2026 (the older copies stay locked and still open with `npm run verify`).
 
 **Mac data backup: live since October 2, 2026.** The first real run (11:55 AM, under launchd)
@@ -49,6 +49,7 @@ nightly at 4:30 AM; Watchman alerts after 30 hours of silence or any red night.
 | Study Rooms | Firestore, nightly |
 | Exhibition Tours | Firestore, nightly |
 | LV Zion database (LV Zion app, LV Mission, Mother's Love, Bible Study Tracker, Academy Quiz) | Supabase, nightly |
+| LV Zion App, new (its own database, added October 7, 2026) | Supabase, nightly |
 | Personal Plaud (transcripts, to-dos, memories) | SQLite, nightly |
 
 ## Everyday commands

@@ -21,6 +21,7 @@ stays in this Mac's Keychain, and `npm run verify` opens them for you.)
 | Study Rooms | Bookings and the private notes only admins can see |
 | Exhibition Tours | Tours, exhibitions and bookings |
 | LV Zion database (LV Zion app, LV Mission, Mother's Love, Bible Study Tracker, Academy Quiz) | Partner assignments, locations, sign-ups, contacts, all quiz work, and everyone's logins |
+| LV Zion App, new (its own database, since October 7, 2026) | Everything the new church app stores: people, accounts, and later worship duties and room bookings |
 | Personal Plaud | Transcripts, to-dos and memories |
 
 The Mac keeps 14 nightly and 8 weekly copies of each. Google Drive keeps every copy.

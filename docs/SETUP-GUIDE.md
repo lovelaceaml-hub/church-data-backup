@@ -12,9 +12,10 @@ both jobs. The only key that still matters is the old one in this Mac's Keychain
 
 ## If the church dry run ever says “awaiting setup”
 
-There are six sources: the four Firestore projects, the LV Zion Supabase database
+There are seven sources: the four Firestore projects, the LV Zion Supabase database
 (`lv-preaching`, Keychain entry `church-backup-db-url-preaching`, which also holds the Bible Study
-Tracker and Academy Quiz), and Personal Plaud. No database password is ever pasted into this repo
+Tracker and Academy Quiz), the new LV Zion App database (`lv-zion-app`, Keychain entry
+`church-backup-db-url-lv-zion-app`, added October 7, 2026), and Personal Plaud. No database password is ever pasted into this repo
 or a command line.
 
 **The LV Zion database** (`lv-preaching`)
@@ -35,7 +36,16 @@ Then check:
 cd ~/Projects/church-data-backup && npm run backup:dry
 ```
 
-All six lines should say `ok`.
+All seven lines should say `ok`.
+
+**The new LV Zion App database** (`lv-zion-app`)
+
+Same steps as above, with the project `lv-zion-app` and this Keychain entry (it was filled in on
+October 7, 2026 when the project was created; redo it only if the database password changes):
+
+```bash
+security add-generic-password -U -a "$USER" -s church-backup-db-url-lv-zion-app -w
+```
 
 ## If the Mac data job ever needs reinstalling
 

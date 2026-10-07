@@ -133,6 +133,33 @@ export function validateReceipt(receipt) {
 }
 
 /**
+ * Sources that are backed up every night but do not gate the Preaching
+ * receipt. The receipt belongs to the old LV Zion app's repair gate; a source
+ * added later (the new LV Zion App database, October 2026) must never be able
+ * to withhold it, or adding a backup would change how an old app behaves.
+ * A failure of one of these sources still turns the night red.
+ */
+export const RECEIPT_NON_GATING_SOURCES = new Set(["supabase-lv-zion-app"]);
+
+/**
+ * Whether every receipt-gating source finished ok and no other failure was
+ * recorded. `results` is the per-source list ({ name, state }); `failures`
+ * is the run's failure list, where a source failure is written as
+ * "<name>: <summary>" and other failures (weekly promotion, offsite) carry no
+ * source prefix. Pending and failing non-gating sources are ignored here.
+ */
+export function allSourcesCompleteForReceipt({ results, failures, nonGating = RECEIPT_NON_GATING_SOURCES }) {
+  if (!Array.isArray(results) || !Array.isArray(failures)) return false;
+  const gatingSourcesOk = results
+    .filter((r) => !nonGating.has(r?.name))
+    .every((r) => r?.state === "ok");
+  const otherFailures = failures.filter(
+    (f) => ![...nonGating].some((name) => typeof f === "string" && f.startsWith(`${name}: `)),
+  );
+  return gatingSourcesOk && otherFailures.length === 0;
+}
+
+/**
  * A receipt may be made only for a complete run whose target snapshot and
  * complete encrypted offsite sync both succeeded.
  */

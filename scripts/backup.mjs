@@ -49,6 +49,7 @@ import { FIRESTORE_PROJECTS, resolveMacSourceMode } from "./sources.mjs";
 import { connect, dumpPostgres, hostStyle } from "./supabase.mjs";
 import { dumpSqlite } from "./sqlite.mjs";
 import {
+  allSourcesCompleteForReceipt,
   createReceipt,
   isCompleteVerifiedRun,
   newReceiptRunId,
@@ -94,6 +95,16 @@ const SUPABASE_DBS = [
     ref: "cvuwdlmlukepwfffpgdu",
     app: "LV Zion app + LV Mission + Mother's Love + Bible Study Tracker + Academy Quiz",
     keychainService: "church-backup-db-url-preaching",
+  },
+  {
+    // The new LV Zion App (fresh start, October 2026). Its own Supabase project,
+    // separate from lv-preaching. Added by LV Zion App plan Section 1.
+    // Listed in RECEIPT_NON_GATING_SOURCES (scripts/receipt.mjs): a pending or
+    // failing night here never withholds the old app's backup receipt.
+    name: "supabase-lv-zion-app",
+    ref: "xccetvzppouwrlsmiapt",
+    app: "LV Zion App (new, lv-zion-app)",
+    keychainService: "church-backup-db-url-lv-zion-app",
   },
 ];
 
@@ -371,7 +382,9 @@ if (!DRY_RUN) {
       console.log("     Offsite ledger was unparseable: treated as empty and re-verified all files.");
     }
 
-    const allSourcesComplete = failures.length === 0 && pending.length === 0;
+    // Pending or failing non-gating sources (see RECEIPT_NON_GATING_SOURCES)
+    // do not block the receipt; they still make the run red below.
+    const allSourcesComplete = allSourcesCompleteForReceipt({ results, failures });
     if (PLAUD_ONLY) {
       // The cloud job sends the receipt from cutover day; this job no longer
       // has a Supabase snapshot to vouch for.
