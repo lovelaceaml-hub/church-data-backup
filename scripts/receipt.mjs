@@ -153,11 +153,15 @@ export function allSourcesCompleteForReceipt({ results, failures, nonGating = RE
   const gatingSourcesOk = results
     .filter((r) => !nonGating.has(r?.name))
     .every((r) => r?.state === "ok");
+  // A weekly-promotion failure names the file, e.g.
+  // "weekly promotion daily-2026-10-12-supabase-lvzion.json: EACCES".
   const otherFailures = failures.filter(
     (f) =>
       ![...nonGating].some(
         (name) =>
-          typeof f === "string" && (f.startsWith(`${name}: `) || f.startsWith(`weekly promotion ${name}: `)),
+          typeof f === "string" &&
+          (f.startsWith(`${name}: `) ||
+            (f.startsWith("weekly promotion ") && f.slice(0, f.indexOf(": ")).includes(`-${name}.`))),
       ),
   );
   return gatingSourcesOk && otherFailures.length === 0;

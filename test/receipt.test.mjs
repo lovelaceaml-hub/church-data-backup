@@ -293,7 +293,7 @@ test("a pending or failing non-gating source never withholds the Preaching recei
   assert.equal(
     allSourcesCompleteForReceipt({
       results: [...gating, { name: "supabase-lvzion", state: "ok" }],
-      failures: ["weekly promotion supabase-lvzion: EACCES"],
+      failures: ["weekly promotion daily-2026-10-12-supabase-lvzion.json: EACCES"],
     }),
     true,
   );
@@ -301,10 +301,11 @@ test("a pending or failing non-gating source never withholds the Preaching recei
   assert.equal(
     allSourcesCompleteForReceipt({
       results: gating,
-      failures: ["weekly promotion supabase-preaching: EACCES"],
+      failures: ["weekly promotion daily-2026-10-12-supabase-preaching.json: EACCES"],
     }),
     false,
   );
+  assert.equal(allSourcesCompleteForReceipt({ results: gating, failures: ["offsite: DRIVE_UNAVAILABLE"] }), false);
   // The non-gating set can be widened or emptied explicitly.
   assert.equal(
     allSourcesCompleteForReceipt({
