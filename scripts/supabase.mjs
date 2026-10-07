@@ -62,6 +62,7 @@ export function connect(url) {
     idle_timeout: 10,
     connect_timeout: 20,
     prepare: false, // required through the Supabase pooler
+    ssl: "require", // never read member data over a clear-text connection (lv-zion-app enforces TLS)
     onnotice: () => {},
   });
 }

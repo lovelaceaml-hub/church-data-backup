@@ -191,6 +191,24 @@ test("one failing source does not lose the others, but the night is red and send
   assert.equal(fake.state.receipts.length, 0);
 });
 
+test("a failing optional source (supabase-lvzion) turns the night red but still sends the Preaching receipt", async () => {
+  const LVZION_URL = "postgresql://postgres.lvzionref:synthetic-db-password@aws-0-us-west-1.pooler.supabase.com:5432/postgres";
+  const { fake, options } = setup({ env: { RECEIPT: "on", SUPABASE_DB_URL_LVZION: LVZION_URL } });
+  const healthy = options.readPostgresImpl;
+  options.readPostgresImpl = async (url) => {
+    if (url.includes("lvzionref")) throw new Error(`connect failed for ${url}`);
+    return healthy(url);
+  };
+  const result = await runCloudBackup(options);
+  assert.equal(result.ok, false);
+  const failure = result.failures.find((f) => f.startsWith("supabase-lvzion"));
+  assert.ok(failure, "the optional source's failure is recorded");
+  assert.doesNotMatch(failure, /synthetic-db-password/);
+  assert.equal(result.failures.filter((f) => f.startsWith("supabase-preaching")).length, 0);
+  assert.equal(fake.state.receipts.length, 1, "the old app's receipt still goes out");
+  assert.match(result.receiptStatus, /^delivered/);
+});
+
 test("missing secrets are named, never guessed: no federated token, no database URL", async () => {
   const { options } = setup({ env: { FIRESTORE_ACCESS_TOKEN: "", SUPABASE_DB_URL_PREACHING: "" } });
   const result = await runCloudBackup(options);

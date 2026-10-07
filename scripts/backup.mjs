@@ -101,7 +101,7 @@ const SUPABASE_DBS = [
     // separate from lv-preaching. Added by LV Zion App plan Section 1.
     // Listed in RECEIPT_NON_GATING_SOURCES (scripts/receipt.mjs): a pending or
     // failing night here never withholds the old app's backup receipt.
-    name: "supabase-lv-zion-app",
+    name: "supabase-lvzion",
     ref: "xccetvzppouwrlsmiapt",
     app: "LV Zion App (new, lv-zion-app)",
     keychainService: "church-backup-db-url-lv-zion-app",

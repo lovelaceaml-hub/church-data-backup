@@ -139,7 +139,7 @@ export function validateReceipt(receipt) {
  * to withhold it, or adding a backup would change how an old app behaves.
  * A failure of one of these sources still turns the night red.
  */
-export const RECEIPT_NON_GATING_SOURCES = new Set(["supabase-lv-zion-app"]);
+export const RECEIPT_NON_GATING_SOURCES = new Set(["supabase-lvzion"]);
 
 /**
  * Whether every receipt-gating source finished ok and no other failure was
@@ -154,7 +154,11 @@ export function allSourcesCompleteForReceipt({ results, failures, nonGating = RE
     .filter((r) => !nonGating.has(r?.name))
     .every((r) => r?.state === "ok");
   const otherFailures = failures.filter(
-    (f) => ![...nonGating].some((name) => typeof f === "string" && f.startsWith(`${name}: `)),
+    (f) =>
+      ![...nonGating].some(
+        (name) =>
+          typeof f === "string" && (f.startsWith(`${name}: `) || f.startsWith(`weekly promotion ${name}: `)),
+      ),
   );
   return gatingSourcesOk && otherFailures.length === 0;
 }

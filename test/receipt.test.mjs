@@ -262,15 +262,15 @@ test("a pending or failing non-gating source never withholds the Preaching recei
   // The new LV Zion App database is backed up but does not gate the receipt.
   assert.equal(
     allSourcesCompleteForReceipt({
-      results: [...gating, { name: "supabase-lv-zion-app", state: "pending" }],
+      results: [...gating, { name: "supabase-lvzion", state: "pending" }],
       failures: [],
     }),
     true,
   );
   assert.equal(
     allSourcesCompleteForReceipt({
-      results: [...gating, { name: "supabase-lv-zion-app", state: "fail" }],
-      failures: ["supabase-lv-zion-app: ECONNREFUSED: paused project"],
+      results: [...gating, { name: "supabase-lvzion", state: "fail" }],
+      failures: ["supabase-lvzion: ECONNREFUSED: paused project"],
     }),
     true,
   );
@@ -289,6 +289,14 @@ test("a pending or failing non-gating source never withholds the Preaching recei
     }),
     false,
   );
+  // A Sunday weekly-promotion failure of the non-gating source's own file is excused too.
+  assert.equal(
+    allSourcesCompleteForReceipt({
+      results: [...gating, { name: "supabase-lvzion", state: "ok" }],
+      failures: ["weekly promotion supabase-lvzion: EACCES"],
+    }),
+    true,
+  );
   // Failures that belong to no source (weekly promotion, offsite) still block it.
   assert.equal(
     allSourcesCompleteForReceipt({
@@ -300,7 +308,7 @@ test("a pending or failing non-gating source never withholds the Preaching recei
   // The non-gating set can be widened or emptied explicitly.
   assert.equal(
     allSourcesCompleteForReceipt({
-      results: [...gating, { name: "supabase-lv-zion-app", state: "pending" }],
+      results: [...gating, { name: "supabase-lvzion", state: "pending" }],
       failures: [],
       nonGating: new Set(),
     }),

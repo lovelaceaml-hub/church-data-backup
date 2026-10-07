@@ -343,7 +343,13 @@ export async function runCloudBackup({
 
     // -------------------------------------------------------------- receipt
     if (receiptOn) {
-      if (failures.length === 0 && manifestVerified && preaching) {
+      // A failure of a source marked `receipt: false` in sources.mjs (the new
+      // LV Zion app's database) makes the night red but must never withhold
+      // the old app's receipt: adding a backup source may not change how the
+      // old app behaves. Retention above still waits for a fully green night.
+      const nonReceiptSources = CLOUD_POSTGRES_SOURCES.filter((s) => s.receipt === false).map((s) => s.name);
+      const receiptBlocking = failures.filter((f) => !nonReceiptSources.some((n) => f.startsWith(`${n}: `)));
+      if (receiptBlocking.length === 0 && manifestVerified && preaching) {
         try {
           const receipt = createReceipt({
             runId,
