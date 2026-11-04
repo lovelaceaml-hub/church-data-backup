@@ -1,5 +1,9 @@
 # Church Data Backup handoff
 
+## Why both Mac jobs failed at the Drive step (found 2026-11-03)
+
+Jobs started by launchd cannot open a Drive file stored online only: the read fails with `Unknown system error -11` (EDEADLK), because macOS turns off downloading dataless files for them. The same read works from a terminal, which is why it looked random. Tested under launchd with one-off jobs: failed with default settings, with `Nice`, with `LowPriorityIO` and with `ProcessType Interactive`; worked after `setiopolicy_np` switched downloads on for the process. Both plists now start through `~/Automation/launchers/allow-drive-downloads.py`, and the setting carries over to node and its child processes.
+
 ## Cloud church backup (GitHub Actions), built 2026-10-06, in shadow until cutover
 
 The church databases move off the Mac (spec: Phase 2 plan P2-B, sections A, B, C, F, G).
