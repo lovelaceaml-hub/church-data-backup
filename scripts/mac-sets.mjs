@@ -266,6 +266,9 @@ const CATALOG = [
     cadence: "weekly",
     sensitivity: "personal",
     sources: ["Pictures/AI Images", "Movies/AI Videos", "Music/AI Audio", ".codex/generated_images"],
+    // Concept pictures of a work tool, named for it, so they fail this personal
+    // set's work check (red every night since they appeared). work-misc backs them up.
+    exclude: ["Pictures/AI Images/om-rcm-downloads-panel"],
     mirror: { settleHours: 24 },
   }),
   set({
@@ -326,7 +329,20 @@ const CATALOG = [
     // unpushed AI OS guide and a Personal Flow worktree checklist mention
     // OptimuMedicine work.
     git: {
-      repos: [OM_RCM, OM, "Projects", "Projects/ai-usage-dashboard", "Projects/Archive/AI_Project_Operating_System", "Projects/personal-flow"],
+      repos: [OM_RCM, OM, "Projects", "Projects/ai-usage-dashboard", "Projects/Archive/AI_Project_Operating_System"],
+    },
+  }),
+  // Split out of om-git on 2026-11-03. Full history of all six repos no longer
+  // fit the 512 MB limit on one snapshot, and this repo alone is about half of
+  // it. Work destination for the same reason it was in om-git.
+  set({
+    name: "personal-flow-git",
+    destination: "work",
+    kind: "git",
+    cadence: "weekly",
+    sensitivity: "phi-work",
+    git: {
+      repos: ["Projects/personal-flow"],
     },
   }),
   set({
@@ -421,6 +437,7 @@ const CATALOG = [
     compress: true,
     sensitivity: "mixed",
     sources: [
+      "Pictures/AI Images/om-rcm-downloads-panel",
       "Projects/personal-plaud/scripts/export_optimumedicine_notes.py",
       "Projects/personal-plaud/data/optimumedicine_scan.json",
       "Projects/personal-plaud/data/optimumedicine_scan.md",
