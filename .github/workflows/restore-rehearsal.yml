@@ -5,9 +5,9 @@
 # docs/RESTORE-REHEARSAL.md.
 name: Restore rehearsal
 
+# Manual only until the cloud backup is live. docs/CLOUD-SWITCH.md restores the
+# monthly schedule as its last step.
 on:
-  schedule:
-    - cron: "41 11 1 * *" # the 1st of each month, 4:41 AM Pacific daylight time
   workflow_dispatch:
     inputs:
       self_test_mismatch:
@@ -27,14 +27,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      WORK: ${{ runner.temp }}/rehearsal
-      STACK: ${{ runner.temp }}/stack
       # The local Supabase stack's fixed development credentials (not secrets).
       DB_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
       ADMIN_URL: postgresql://supabase_admin:postgres@127.0.0.1:54322/postgres
       OPS_BEAT_URL: ${{ secrets.OPS_BEAT_URL }}
       OPS_TOKEN_CLOUD: ${{ secrets.OPS_TOKEN_CLOUD }}
     steps:
+      # GitHub rejects the runner context in a job-level env block, which made
+      # this whole file invalid, so these two folders are set here instead.
+      - name: Working folders
+        run: |
+          echo "WORK=$RUNNER_TEMP/rehearsal" >> "$GITHUB_ENV"
+          echo "STACK=$RUNNER_TEMP/stack" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

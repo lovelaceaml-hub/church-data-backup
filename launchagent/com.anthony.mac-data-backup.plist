@@ -13,7 +13,7 @@
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>NVM_BIN="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"; export PATH="$NVM_BIN:/usr/bin:/bin:/usr/sbin:/sbin"; exec node scripts/mac-backup.mjs</string>
+    <string>NVM_BIN="$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"; export PATH="$NVM_BIN:/usr/bin:/bin:/usr/sbin:/sbin"; exec /usr/bin/python3 -I "$HOME/Automation/launchers/allow-drive-downloads.py" "$(command -v node)" scripts/mac-backup.mjs</string>
   </array>
 
   <key>WorkingDirectory</key>
