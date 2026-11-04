@@ -20,7 +20,7 @@ back from Drive and checked before anything older is removed.
 | On this Mac | `/Users/anthony/Backups/church-data/` and `/Users/anthony/Backups/mac-data/` |
 | Runs by itself | 3:30 AM (church) and 4:30 AM (Mac), nothing to open |
 
-## Cloud church backup (in shadow until cutover)
+## Cloud church backup (not switched on yet, see docs/CLOUD-SWITCH.md)
 
 From cutover day the church databases (four Firestore apps and the LV Zion Supabase database) are
 backed up every night by GitHub Actions, with no Mac involved: `.github/workflows/cloud-backup.yml`

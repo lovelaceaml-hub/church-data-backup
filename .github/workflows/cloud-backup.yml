@@ -7,9 +7,10 @@
 # LV Zion app about 4 minutes later and is good for 30 minutes.
 name: Cloud church backup
 
+# Manual only until cutover: every scheduled run since 2026-10-06 failed because
+# the secrets and variables were never set. To go live, follow
+# docs/CLOUD-SWITCH.md, which restores the schedule as its last step.
 on:
-  schedule:
-    - cron: "23 10 * * *" # 3:23 AM Pacific daylight time, 2:23 AM standard time
   workflow_dispatch:
     inputs:
       receipt:
