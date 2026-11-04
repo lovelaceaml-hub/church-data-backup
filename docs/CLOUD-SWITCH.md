@@ -1,8 +1,9 @@
 # Switching the church backup to the cloud
 
-Status on 2026-11-03: built, never switched on. The repository has no Actions secrets or
-variables, so the cloud run has stopped at its first Google step since 2026-10-06 (33 runs, none
-green, each with a failure email). The Mac job still does all the backing up.
+Status on 2026-11-03: built, never switched on. No run has passed since 2026-10-06. The repository
+has no Actions secrets or variables, so the job stops at its first Google step. From 2026-10-17 to
+2026-10-31 the jobs did not start at all, because GitHub billing had stopped them. The Mac job still
+does all the backing up.
 The cloud workflows are manual only until the steps below are done.
 
 The job holds church data only: Firestore and Supabase app data. No patient data. Personal Plaud
