@@ -21,6 +21,8 @@ The campaign's lasting tables joined the backup on this day (HANDOFF, top). Befo
 
 Result: MATCH, 14 tables. Cross-check: the 3,249 hearts on published recognitions in the copy equal the live site's likes total read at the same minute. Counts only were printed; the extract and the cluster were deleted afterwards.
 
+The first real backup with the rule ran the same day at 12:44 PM through the installed nightly job: its `mothers_love` tables hold exactly the counts in this table, and the Drive copy's sha256 equals the Mac copy's.
+
 ## Cloud backup rehearsal (monthly, from the first green cloud night)
 
 `.github/workflows/restore-rehearsal.yml` runs on the 1st of each month and on demand. It never
