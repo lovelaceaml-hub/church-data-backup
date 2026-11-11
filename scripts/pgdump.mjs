@@ -13,8 +13,8 @@
  * image's pg_dump is older than the server.
  *
  * The schema lists are computed from the catalog at run time, so a new app
- * schema is picked up without a code change. The Mother's Love privacy
- * boundary is the same rule the JSON pass uses (shouldSkipTableRows).
+ * schema is picked up without a code change. The Mother's Love row rule
+ * is the same one the JSON pass uses (shouldSkipTableRows).
  *
  * Portable: no HOME paths, no Drive mount, no Keychain. The connection string
  * only ever travels in an environment variable, never on a command line.
@@ -126,8 +126,8 @@ export function tablePattern(schema, table) {
 
 /**
  * Tables in app schemas whose rows stay out of the dump, by the same rule as
- * the JSON pass. Today that is every mothers_love table except
- * daily_aggregates and settings (HANDOFF, Sept 7).
+ * the JSON pass. Today that is the four short-lived mothers_love tables
+ * (HANDOFF, 2026-11-11); every other app table keeps its rows.
  */
 export function excludedAppTableData(tables, appSchemas) {
   const app = new Set(appSchemas);

@@ -35,7 +35,8 @@ lovelaceaml-hub/church-data-backup -f receipt=on`. Details: [docs/HANDOFF.md](do
 ## Status
 
 **Church backup: live since July 2026**, seven sources, verified nightly. Plain copies since
-October 2, 2026 (the older copies stay locked and still open with `npm run verify`).
+October 2, 2026 (the older copies stay locked and still open with `npm run verify`). Since
+November 11, 2026 the LV Zion database copy includes every Mother's Love recognition and heart.
 
 **Mac data backup: live since October 2, 2026.** The first real run (11:55 AM, under launchd)
 finished green with 23 of 23 sets; `npm run mac:verify -- --offsite 3` opened 48 copies (local and Drive) with 0 failures, and one

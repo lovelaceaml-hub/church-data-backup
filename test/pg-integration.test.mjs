@@ -68,7 +68,7 @@ create table cron.job_run_details (runid int primary key);
 create schema vault; create table vault.secrets (id int, secret text);
 create schema extensions;
 create schema mothers_love;
-create table mothers_love.members (id int primary key, name text);
+create table mothers_love.display_sessions (id int primary key, name text);
 create table mothers_love.daily_aggregates (day date primary key, n int);
 create table mothers_love.settings (k text primary key, v text);
 create schema quiz; create table quiz.questions (id int primary key, body text);
@@ -94,7 +94,7 @@ insert into storage.migrations values (1);
 insert into cron.job values (1, '*/5 * * * *', 'select 1', true), (2, '0 3 * * *', 'select 2', true);
 insert into cron.job_run_details values (1);
 insert into vault.secrets values (1, 'synthetic-vault-secret');
-insert into mothers_love.members values (1, 'Synthetic Person');
+insert into mothers_love.display_sessions values (1, 'Synthetic Person');
 insert into mothers_love.daily_aggregates values ('2026-10-01', 4);
 insert into mothers_love.settings values ('k', 'v');
 insert into quiz.questions values (1, 'q');
@@ -147,7 +147,7 @@ test("pg_dump, the cloud job and the restore rehearsal agree end to end on a loc
   assert.equal(catalog.counts.app.triggers, 1);
   assert.equal(catalog.counts.app.functions, 2);
   assert.equal(catalog.managedTriggers.length, 1);
-  assert.equal(snapshot.tables["mothers_love.members"], undefined, "JSON pass skips Mother's Love rows");
+  assert.equal(snapshot.tables["mothers_love.display_sessions"], undefined, "JSON pass skips Mother's Love short-lived rows");
 
   // The cloud job with the real dumps.
   const fake = createFakeGoogle({ firestore: { "lvz-rooms": { rooms: [{ id: "r1", fields: {} }] } } });
@@ -172,7 +172,7 @@ test("pg_dump, the cloud job and the restore rehearsal agree end to end on a loc
   const appList = list("app");
   assert.match(appList, /TABLE DATA "?mothers_love"? "?daily_aggregates"?/);
   assert.match(appList, /TABLE DATA "?mothers_love"? "?settings"?/);
-  assert.doesNotMatch(appList, /TABLE DATA "?mothers_love"? "?members"?/);
+  assert.doesNotMatch(appList, /TABLE DATA "?mothers_love"? "?display_sessions"?/);
   assert.match(appList, /POLICY "?public"? "?songs"? "?songs_read"?/);
   assert.doesNotMatch(appList, /vault/);
   const managedList = list("managed");
