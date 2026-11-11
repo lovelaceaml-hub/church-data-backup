@@ -36,8 +36,24 @@ const EXCLUDED_SCHEMAS = new Set([
   "cron",
 ]);
 
+/**
+ * Mother's Love tables that hold only short-lived working state. Every other table in that
+ * schema is kept, including any table added later. Since 2026-09-24 the campaign keeps every
+ * recognition forever (mothers-love Plan 18), so its recognitions, hearts, moderation history
+ * and admin records have to survive a lost database. Anthony's decision of 2026-11-11: back
+ * them up with the rest of the church data. This replaces the rule of 2026-09-07, which kept
+ * only daily_aggregates and settings because the content was temporary then.
+ */
+const MOTHERS_LOVE_THROWAWAY_TABLES = new Set([
+  "idempotency_keys", // duplicate-send guards, cleared after 7 days
+  "rate_limits", // request counters
+  "display_events", // the TV's arrival queue, cleared after 7 days
+  "display_sessions", // live TV session tokens, the same kind of state as auth.sessions
+]);
+
 /** Tables that are regenerated constantly and carry nothing worth restoring. */
 function isThrowaway(schema, table) {
+  if (schema === "mothers_love" && MOTHERS_LOVE_THROWAWAY_TABLES.has(table)) return true;
   if (schema === "realtime") return true; // daily message partitions
   if (schema === "storage" && table.startsWith("s3_multipart_uploads")) return true;
   if (schema === "auth" && ["refresh_tokens", "sessions", "flow_state", "one_time_tokens"].includes(table)) {
@@ -48,12 +64,9 @@ function isThrowaway(schema, table) {
   return false;
 }
 
-const MOTHERS_LOVE_ROW_TABLES = new Set(["daily_aggregates", "settings"]);
-
 /** Return whether a table's row contents are outside the backup policy. */
 export function shouldSkipTableRows(schema, table) {
-  if (EXCLUDED_SCHEMAS.has(schema) || isThrowaway(schema, table)) return true;
-  return schema === "mothers_love" && !MOTHERS_LOVE_ROW_TABLES.has(table);
+  return EXCLUDED_SCHEMAS.has(schema) || isThrowaway(schema, table);
 }
 
 export function connect(url) {

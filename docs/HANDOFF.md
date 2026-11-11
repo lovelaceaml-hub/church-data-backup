@@ -1,5 +1,15 @@
 # Church Data Backup handoff
 
+## Mother's Love recognitions join the backup (2026-11-11)
+
+Anthony's decision of 2026-11-11: the campaign's lasting records are backed up with the rest of the church data, in the same files and the same Drive folder, sender names included. Reason: since 2026-09-24 the campaign keeps every recognition forever (mothers-love Plan 18), but the rule of 2026-09-07 below still left them out because they were temporary when it was written.
+
+- The rule is `shouldSkipTableRows` in `scripts/supabase.mjs`, shared by the JSON pass and the cloud job's `pg_dump`. In the `mothers_love` schema only four short-lived tables are skipped now: `idempotency_keys`, `rate_limits`, `display_events`, `display_sessions`. Every other table is kept, including any table added later.
+- Read-only check against the live database on 2026-11-11 with the new rule (counts only): 14 `mothers_love` tables kept with no read error; 465 recognitions (460 published, 4 held, 1 hidden), 1,138 expression selections, 3,253 hearts, of which the 3,249 on published recognitions equal the live likes total at that minute.
+- Restore rehearsal the same day: that extract went through `node scripts/restore.mjs <file> --rehearse` into a throwaway PostgreSQL 16 cluster on this Mac (127.0.0.1 only): MATCH, 14 tables, every count equal. The extract and the cluster were deleted afterwards. Details in [RESTORE-REHEARSAL.md](RESTORE-REHEARSAL.md).
+- Tests: `test/campaign-retention.test.mjs`, `test/pgdump.test.mjs` and `test/cloud-backup.test.mjs` pass (26 tests). `test/pg-integration.test.mjs` was updated to the new rule but not run to green: in an agent shell its local cluster does not start, on this branch and on `main` alike (PostgreSQL stops with "postmaster became multithreaded during startup" unless `LC_ALL` is set).
+- The full `npm test` suite was not run (it needs Anthony's approval for the run).
+
 ## Why both Mac jobs failed at the Drive step (found 2026-11-03)
 
 Jobs started by launchd cannot open a Drive file stored online only: the read fails with `Unknown system error -11` (EDEADLK), because macOS turns off downloading dataless files for them. The same read works from a terminal, which is why it looked random. Tested under launchd with one-off jobs: failed with default settings, with `Nice`, with `LowPriorityIO` and with `ProcessType Interactive`; worked after `setiopolicy_np` switched downloads on for the process. Both plists now start through `~/Automation/launchers/allow-drive-downloads.py`, and the setting carries over to node and its child processes.
@@ -153,7 +163,7 @@ Tests use temporary directories and synthetic encrypted-looking bytes. They do n
 
 Source records, encrypted backups, heartbeat details, and Keychain values remain outside Git. Reverting the Section 1 commit removes receipt publication but does not delete any local or Drive backup file. Reverting the Section 11 commit restores the prior offsite behavior; it does not delete any local or Drive backup file created while the new sync was active.
 
-## 2026-09-07 Mother's Love retention boundary
+## 2026-09-07 Mother's Love retention boundary (replaced on 2026-11-11, see the top of this file)
 
 The Supabase dump now supports the new `mothers_love` namespace in the shared database. It records row contents only for the exact `mothers_love.daily_aggregates` and `mothers_love.settings` tables. Every other table in that schema is recorded in the skipped list before any row query is attempted, so campaign recognitions, submissions, events, receipts, and future private tables do not enter a backup. Existing `public` and `auth` behavior is unchanged, including retention of account rows and exclusion of live session rows.
 

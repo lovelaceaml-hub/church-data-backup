@@ -25,7 +25,7 @@ function snapshotAndCatalog() {
       tables: { "public.songs": [{ id: 1 }, { id: 2 }], "auth.users": [{ id: "u1" }] },
       ddl: { columns: [], constraints: [], views: [], sequences: [] },
       counts: { tables: 2, rows: 3, skipped: 4 },
-      skipped: ["mothers_love.members"],
+      skipped: ["mothers_love.display_sessions"],
     },
     catalog: {
       serverMajor: 17,

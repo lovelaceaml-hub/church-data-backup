@@ -2,6 +2,25 @@
 
 *An untested backup is worse than none, because it makes you feel safe. This is the test.*
 
+## Mother's Love recognitions, rehearsed on 2026-11-11
+
+The campaign's lasting tables joined the backup on this day (HANDOFF, top). Before the rule went into the nightly job, the same code read the live database once, read-only, and the `mothers_love` part of that snapshot was restored with `node scripts/restore.mjs <file> --rehearse` into a throwaway PostgreSQL 16 cluster on this Mac, listening on 127.0.0.1 only. No live database was written to.
+
+| Table | Restored / in the copy |
+|---|---|
+| recognitions | 465 / 465 |
+| recognition_expressions | 1,138 / 1,138 |
+| recognition_reactions (hearts) | 3,253 / 3,253 |
+| contribution_state | 465 / 465 |
+| daily_aggregates | 51 / 51 |
+| schema_migrations | 16 / 16 |
+| color_polish_weekly_focus | 10 / 10 |
+| devices | 2 / 2 |
+| admin_memberships, color_polish_presentation, settings | 1 / 1 each |
+| admin_audit, campaign_invitations, recognitions_archive | 0 / 0 each |
+
+Result: MATCH, 14 tables. Cross-check: the 3,249 hearts on published recognitions in the copy equal the live site's likes total read at the same minute. Counts only were printed; the extract and the cluster were deleted afterwards.
+
 ## Cloud backup rehearsal (monthly, from the first green cloud night)
 
 `.github/workflows/restore-rehearsal.yml` runs on the 1st of each month and on demand. It never

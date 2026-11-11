@@ -29,23 +29,25 @@ test("schemas split into app (dumped with DDL) and Supabase-managed, computed fr
   assert.ok(managed.includes("auth") && managed.includes("vault") && managed.includes("pg_toast"));
 });
 
-test("the Mother's Love rule is the JSON pass's own: only daily_aggregates and settings keep their rows", () => {
+test("the Mother's Love rule is the JSON pass's own: only its short-lived tables lose their rows", () => {
   const tables = [
     { schema: "mothers_love", table: "daily_aggregates" },
     { schema: "mothers_love", table: "settings" },
-    { schema: "mothers_love", table: "members" },
-    { schema: "mothers_love", table: "entries" },
+    { schema: "mothers_love", table: "recognitions" },
+    { schema: "mothers_love", table: "recognition_reactions" },
+    { schema: "mothers_love", table: "idempotency_keys" },
+    { schema: "mothers_love", table: "display_sessions" },
     { schema: "public", table: "songs" },
     { schema: "auth", table: "sessions" },
   ];
-  assert.deepEqual(excludedAppTableData(tables, ["mothers_love", "public"]), ["mothers_love.entries", "mothers_love.members"]);
+  assert.deepEqual(excludedAppTableData(tables, ["mothers_love", "public"]), ["mothers_love.display_sessions", "mothers_love.idempotency_keys"]);
 });
 
 test("dump arguments quote every identifier and carry no connection string", () => {
-  const args = appDumpArgs({ appSchemas: ["public", "odd\"name"], excludeData: ["mothers_love.members"], file: "/out/a.dump" });
+  const args = appDumpArgs({ appSchemas: ["public", "odd\"name"], excludeData: ["mothers_love.display_sessions"], file: "/out/a.dump" });
   assert.ok(args.includes('--schema="public"'));
   assert.ok(args.includes('--schema="odd""name"'));
-  assert.ok(args.includes('--exclude-table-data="mothers_love"."members"'));
+  assert.ok(args.includes('--exclude-table-data="mothers_love"."display_sessions"'));
   assert.ok(args.includes("--format=custom") && args.includes("--quote-all-identifiers") && args.includes("--no-publications"));
   const managed = managedDumpArgs({ schemas: ["auth", "storage", "cron"], file: "/out/m.dump" });
   assert.ok(managed.includes("--data-only"));
@@ -108,7 +110,7 @@ const CATALOG = {
   serverMajor: 17,
   customRoles: [],
   schemas: { app: ["mothers_love", "public"], managed: ["auth", "cron", "storage", "vault"] },
-  tables: [{ schema: "mothers_love", table: "members" }, { schema: "public", table: "songs" }],
+  tables: [{ schema: "mothers_love", table: "display_sessions" }, { schema: "public", table: "songs" }],
 };
 
 test("dumpDatabase takes the app and managed dumps and counts their entries", async () => {
