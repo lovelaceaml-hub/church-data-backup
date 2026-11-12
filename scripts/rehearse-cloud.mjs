@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 
 import { APP_TAG, createDrive, getAccessToken } from "./drive-api.mjs";
 import { sendBeat } from "./ops-beat.mjs";
-import { MANAGED_DATA_EXCLUDED_TABLES, pgRunner, quoteIdent, readCatalog, redact } from "./pgdump.mjs";
+import { MANAGED_DATA_EXCLUDED_TABLES, pgRunner, quoteIdent, readCatalog, redact, roleRestoreStatements } from "./pgdump.mjs";
 import { connect } from "./supabase.mjs";
 
 export const JOB = "church-backup-rehearsal";
@@ -184,6 +184,22 @@ export async function rehearsePostgres({ dir, dbUrl, adminUrl = dbUrl, selfTestM
           await admin.unsafe(`create extension if not exists ${quoteIdent(ext.name)} with schema ${quoteIdent(ext.schema)}`);
         } catch {
           // An extension the local image lacks shows up below as a restore error.
+        }
+      }
+      // Custom roles come from their recorded definitions (the dumps cannot hold
+      // them). Every role first, then its settings and memberships, so a
+      // membership never names a role that does not exist yet. No password is
+      // recorded, so a login role comes back unable to sign in.
+      const missingRoles = [];
+      for (const definition of catalog.roleDefinitions ?? []) {
+        const [{ n }] = await admin`select count(*)::int as n from pg_roles where rolname = ${definition.name}`;
+        if (n === 0) missingRoles.push(definition);
+      }
+      for (const statement of roleRestoreStatements(missingRoles)) {
+        try {
+          await admin.unsafe(statement);
+        } catch {
+          problems.push("a custom role could not be recreated from its recorded definition");
         }
       }
     } finally {

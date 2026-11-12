@@ -9,6 +9,9 @@ import {
   checkDumpUrl,
   classifySchemas,
   customRoles,
+  roleDefinition,
+  roleRestoreStatements,
+  rolesAreRecorded,
   dumpDatabase,
   excludedAppTableData,
   majorFromVersionString,
@@ -130,10 +133,53 @@ test("dumpDatabase refuses an older pg_dump, custom roles, and redacts a failure
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgdump-test-"));
   await assert.rejects(dumpDatabase({ dbUrl: SECRET_URL, outDir, prefix: "p", catalog: CATALOG, pg: pgRunner({ outDir, localBin: "", run: fakeRun({ major: 16 }).run }) }), /older than the server/);
   await assert.rejects(dumpDatabase({ dbUrl: SECRET_URL, outDir, prefix: "p", catalog: { ...CATALOG, customRoles: ["reporting"] }, pg: pgRunner({ outDir, localBin: "", run: fakeRun().run }) }), /custom database role/);
+  // A custom role whose definition is recorded no longer stops the dump.
+  const recorded = { ...CATALOG, customRoles: ["reporting"], roleDefinitions: [roleDefinition({ name: "reporting", login: false })] };
+  const withRole = await dumpDatabase({ dbUrl: SECRET_URL, outDir, prefix: "r", catalog: recorded, pg: pgRunner({ outDir, localBin: "", run: fakeRun().run }), env: {} });
+  assert.equal(withRole.outputs.length, 2);
   await assert.rejects(dumpDatabase({ dbUrl: SECRET_URL, outDir, prefix: "p", catalog: CATALOG, pg: pgRunner({ outDir, localBin: "", run: fakeRun({ failApp: true }).run }) }), (error) => {
     assert.match(error.message, /\[redacted\]/);
     assert.doesNotMatch(error.message, /synthetic-password/);
     return true;
   });
   fs.rmSync(outDir, { recursive: true, force: true });
+});
+
+test("a custom role is recorded as statements that recreate it, never with a password", () => {
+  const memberships = [
+    { role: "reporting", member: "authenticator" },
+    { role: "pg_read_all_data", member: "reporting" },
+    { role: "service_role", member: "postgres" },
+  ];
+  const login = roleDefinition({ name: "app_runtime", login: true, inherit: true, createrole: false, createdb: false, replication: false, bypassrls: false, connlimit: 20, config: ["statement_timeout=8s", "search_path=\"$user\", public", "bad key=1"] }, memberships);
+  assert.deepEqual(login, {
+    name: "app_runtime",
+    login: true,
+    statements: [
+      'CREATE ROLE "app_runtime" WITH LOGIN INHERIT NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 20',
+      `ALTER ROLE "app_runtime" SET statement_timeout TO '8s'`,
+      `ALTER ROLE "app_runtime" SET search_path TO '"$user", public'`,
+    ],
+  });
+  const group = roleDefinition({ name: 'odd"name', login: false, inherit: false, connlimit: -1, config: null }, memberships);
+  assert.deepEqual(group.statements, ['CREATE ROLE "odd""name" WITH NOLOGIN NOINHERIT NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS']);
+  const reporting = roleDefinition({ name: "reporting", login: false }, memberships);
+  assert.deepEqual(reporting.statements.slice(1), ['GRANT "reporting" TO "authenticator"', 'GRANT "pg_read_all_data" TO "reporting"']);
+  for (const definition of [login, group, reporting]) {
+    for (const statement of definition.statements) assert.doesNotMatch(statement, /PASSWORD|SUPERUSER/i);
+  }
+});
+
+test("roles are recreated before their settings and memberships, each statement once", () => {
+  const a = { name: "a", statements: ['CREATE ROLE "a" WITH NOLOGIN', 'GRANT "b" TO "a"'] };
+  const b = { name: "b", statements: ['CREATE ROLE "b" WITH NOLOGIN', 'GRANT "b" TO "a"', `ALTER ROLE "b" SET x TO '1'`] };
+  assert.deepEqual(roleRestoreStatements([a, b]), ['CREATE ROLE "a" WITH NOLOGIN', 'CREATE ROLE "b" WITH NOLOGIN', 'GRANT "b" TO "a"', `ALTER ROLE "b" SET x TO '1'`]);
+  assert.deepEqual(roleRestoreStatements([]), []);
+});
+
+test("a run is refused only when a custom role has no recorded definition", () => {
+  assert.equal(rolesAreRecorded({ customRoles: [] }), true);
+  assert.equal(rolesAreRecorded({ customRoles: ["reporting"] }), false);
+  assert.equal(rolesAreRecorded({ customRoles: ["reporting"], roleDefinitions: [{ name: "other", statements: [] }] }), false);
+  assert.equal(rolesAreRecorded({ customRoles: ["reporting"], roleDefinitions: [{ name: "reporting", statements: [] }] }), true);
 });

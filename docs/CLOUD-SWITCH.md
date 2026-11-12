@@ -6,6 +6,8 @@ has no Actions secrets or variables, so the job stops at its first Google step. 
 does all the backing up.
 The cloud workflows are manual only until the steps below are done.
 
+Status on 2026-11-11: steps 1, 2 and most of 4 are done (the two Google identity variables and the four Supabase and receipt secrets are set). The dry run of 2026-11-04 then failed on the main database's custom roles; that is fixed in code (the roles are recorded, not refused). **Next is step 3, the Google Drive sign-in, which needs Anthony at the Mac**, then step 5.
+
 The job holds church data only: Firestore and Supabase app data. No patient data. Personal Plaud
 stays on the Mac.
 
