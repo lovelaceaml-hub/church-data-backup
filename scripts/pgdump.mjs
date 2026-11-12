@@ -66,9 +66,11 @@ export const MANAGED_DATA_EXCLUDED_TABLES = [
 ];
 
 /**
- * Roles Supabase creates itself. Anything else is a custom role, which
- * pg_dump cannot capture without superuser, so the run fails red when one
- * appears (spec A3).
+ * Roles Supabase creates itself. Anything else is a custom role. pg_dump
+ * cannot capture roles without superuser, so each custom role's definition is
+ * recorded in the manifest instead (never a password; the catalog does not
+ * expose one), and a restore recreates the roles before it loads the dumps.
+ * The run fails red only when a custom role has no recorded definition.
  */
 const BUILTIN_ROLES = new Set([
   "postgres",
@@ -113,6 +115,62 @@ export function isBuiltinRole(name) {
 
 export function customRoles(roleNames) {
   return [...roleNames].filter((name) => !isBuiltinRole(name)).sort();
+}
+
+function quoteLiteral(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+/**
+ * The statements that recreate one custom role, from its pg_roles row and its
+ * memberships. No password is ever part of it: a login role comes back unable
+ * to sign in until its password is set again by hand. SUPERUSER is never
+ * emitted (a hosted database cannot grant it).
+ *
+ *   role        { name, login, inherit, createrole, createdb, replication, bypassrls, connlimit, config }
+ *   memberships [{ role, member }] rows of pg_auth_members by name
+ */
+export function roleDefinition(role, memberships = []) {
+  const name = quoteIdent(role.name);
+  const attributes = [
+    role.login ? "LOGIN" : "NOLOGIN",
+    role.inherit === false ? "NOINHERIT" : "INHERIT",
+    role.createrole ? "CREATEROLE" : "NOCREATEROLE",
+    role.createdb ? "CREATEDB" : "NOCREATEDB",
+    role.replication ? "REPLICATION" : "NOREPLICATION",
+    role.bypassrls ? "BYPASSRLS" : "NOBYPASSRLS",
+  ];
+  const limit = Number.isInteger(role.connlimit) && role.connlimit >= 0 ? ` CONNECTION LIMIT ${role.connlimit}` : "";
+  const statements = [`CREATE ROLE ${name} WITH ${attributes.join(" ")}${limit}`];
+  for (const setting of role.config ?? []) {
+    const at = String(setting).indexOf("=");
+    if (at <= 0) continue;
+    const key = String(setting).slice(0, at);
+    if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(key)) continue;
+    statements.push(`ALTER ROLE ${name} SET ${key} TO ${quoteLiteral(String(setting).slice(at + 1))}`);
+  }
+  for (const membership of memberships) {
+    if (membership.role !== role.name && membership.member !== role.name) continue;
+    statements.push(`GRANT ${quoteIdent(membership.role)} TO ${quoteIdent(membership.member)}`);
+  }
+  return { name: role.name, login: Boolean(role.login), statements };
+}
+
+/**
+ * The statements that bring recorded roles back, in a safe order: every
+ * CREATE ROLE first, then settings and memberships, each statement once, so a
+ * membership never names a role that does not exist yet.
+ */
+export function roleRestoreStatements(definitions) {
+  const creates = definitions.map((definition) => definition.statements[0]).filter(Boolean);
+  const rest = definitions.flatMap((definition) => definition.statements.slice(1));
+  return [...new Set([...creates, ...rest])];
+}
+
+/** True when every custom role has a recorded definition. */
+export function rolesAreRecorded(catalog) {
+  const recorded = new Set((catalog.roleDefinitions ?? []).map((definition) => definition.name));
+  return (catalog.customRoles ?? []).every((name) => recorded.has(name));
 }
 
 /** An exact pg_dump pattern for one identifier: double quoted, quotes doubled. */
@@ -259,6 +317,24 @@ export async function readCatalog(sql) {
   }
 
   const roles = (await sql`select rolname as name from pg_roles order by 1`).map((row) => row.name);
+  const custom = customRoles(roles);
+  let roleDefinitions = [];
+  if (custom.length) {
+    // pg_roles never shows a password, so none can reach the manifest.
+    const rows = await sql`
+      select rolname as name, rolcanlogin as login, rolinherit as inherit, rolcreaterole as createrole,
+             rolcreatedb as createdb, rolreplication as replication, rolbypassrls as bypassrls,
+             rolconnlimit as connlimit, rolconfig as config
+      from pg_roles where rolname = any(${custom}) order by 1`;
+    const memberships = (await sql`
+      select r.rolname as role, m.rolname as member
+      from pg_auth_members am
+      join pg_roles r on r.oid = am.roleid
+      join pg_roles m on m.oid = am.member
+      where r.rolname = any(${custom}) or m.rolname = any(${custom})
+      order by 1, 2`).map((row) => ({ role: row.role, member: row.member }));
+    roleDefinitions = rows.map((row) => roleDefinition(row, memberships));
+  }
 
   // Triggers on Supabase-managed tables (for example an app trigger on
   // auth.users) are in neither dump: the app dump skips managed tables and the
@@ -282,7 +358,8 @@ export async function readCatalog(sql) {
     schemas,
     tables,
     extensions,
-    customRoles: customRoles(roles),
+    customRoles: custom,
+    roleDefinitions,
     managedTriggers,
     counts: {
       tablesPerSchema,
@@ -377,8 +454,8 @@ export async function tocEntries({ pg, file }) {
  */
 export async function dumpDatabase({ dbUrl, outDir, prefix, catalog, pg = pgRunner({ outDir }), env = process.env }) {
   checkDumpUrl(dbUrl);
-  if (catalog.customRoles.length) {
-    throw new Error(`custom database role(s) present (${catalog.customRoles.length}); pg_dump cannot capture roles, see docs/HANDOFF.md`);
+  if (!rolesAreRecorded(catalog)) {
+    throw new Error(`custom database role(s) present (${catalog.customRoles.length}) without a recorded definition; pg_dump cannot capture roles, see docs/HANDOFF.md`);
   }
   const tool = await pgDumpMajor({ outDir, pg });
   if (tool.major < catalog.serverMajor) {

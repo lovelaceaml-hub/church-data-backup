@@ -38,7 +38,7 @@ import { fileURLToPath } from "node:url";
 import { APP_FOLDER_NAME, APP_TAG, FOLDER_MIME, createDrive, digests, getAccessToken, planRetention, sharingProblems, tierFor } from "./drive-api.mjs";
 import { dumpFirestore } from "./firestore.mjs";
 import { sendBeat } from "./ops-beat.mjs";
-import { checkDumpUrl, dumpDatabase, pgDumpMajor, readCatalog, redact } from "./pgdump.mjs";
+import { checkDumpUrl, dumpDatabase, pgDumpMajor, readCatalog, redact, rolesAreRecorded } from "./pgdump.mjs";
 import { createReceipt, publishReceipt } from "./receipt.mjs";
 import { CLOUD_POSTGRES_SOURCES, FIRESTORE_PROJECTS } from "./sources.mjs";
 import { connect, dumpPostgres } from "./supabase.mjs";
@@ -217,6 +217,7 @@ export async function runCloudBackup({
             schemas: catalog.schemas,
             extensions: catalog.extensions,
             customRoles: catalog.customRoles,
+            roleDefinitions: catalog.roleDefinitions ?? [],
             managedTriggers: catalog.managedTriggers ?? [],
             ...catalog.counts,
           },
@@ -224,9 +225,10 @@ export async function runCloudBackup({
         const summary =
           `${snapshot.counts.tables} tables, ${snapshot.counts.rows} rows, ${snapshot.counts.skipped} skipped by policy; ` +
           `${catalog.schemas.app.length} app schemas, ${catalog.counts.app.functions} functions, ${catalog.counts.app.triggers} triggers, ` +
-          `${catalog.counts.app.policies} policies, ${catalog.counts.cronJobs ?? 0} cron jobs`;
+          `${catalog.counts.app.policies} policies, ${catalog.counts.cronJobs ?? 0} cron jobs` +
+          (catalog.customRoles.length ? `, ${catalog.customRoles.length} custom roles recorded` : "");
         if (unreadable) throw new Error(`${unreadable} table(s) unreadable`);
-        if (catalog.customRoles.length) throw new Error(`${catalog.customRoles.length} custom role(s) present; pg_dump cannot capture roles`);
+        if (!rolesAreRecorded(catalog)) throw new Error(`${catalog.customRoles.length} custom role(s) present without a recorded definition; pg_dump cannot capture roles`);
 
         if (dryRun) {
           const tool = await pgDumpMajorImpl({ outDir });
