@@ -211,6 +211,26 @@ test("driveUploadState maps File Provider answers, and anything unknown counts a
   assert.equal(calls.length, 3, "batches of 200");
 });
 
+test("driveUploadState retries smaller batches after a provider timeout", () => {
+  const calls = [];
+  const paths = ["/d/up", "/d/pending", "/d/unknown"];
+  const exec = (_file, args) => {
+    const batch = args.slice(4);
+    calls.push(batch);
+    if (batch.length > 1) throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
+    return JSON.stringify([{
+      NSURLIsUbiquitousItemKey: batch[0] !== "/d/unknown",
+      NSURLUbiquitousItemIsUploadedKey: batch[0] === "/d/up",
+    }]);
+  };
+  const states = driveUploadState(paths, { exec });
+  assert.deepEqual(calls, [paths, paths.slice(0, 1), paths.slice(1), paths.slice(1, 2), paths.slice(2)]);
+  assert.deepEqual([...states.values()].map(state => state.uploaded), [true, false, false]);
+  assert.throws(() => driveUploadState(["/d/stuck"], {
+    exec: () => { throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }); },
+  }), { code: "ETIMEDOUT" });
+});
+
 test("evictFromDrive and importantFreeBytes parse osascript output", () => {
   const evicted = evictFromDrive(["/d/a", "/d/b"], { exec: () => "[true,false]" });
   assert.equal(evicted.get("/d/a"), true);

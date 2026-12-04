@@ -27,12 +27,19 @@ const BATCH = 200;
 const STATE_SCRIPT = `
 ObjC.import("Foundation");
 function run(argv) {
-  const keys = ["NSURLIsUbiquitousItemKey", "NSURLUbiquitousItemIsUploadedKey", "NSURLUbiquitousItemIsUploadingKey", "NSURLUbiquitousItemDownloadingStatusKey"];
+  const fields = ["NSURLIsUbiquitousItemKey", "NSURLUbiquitousItemIsUploadedKey", "NSURLUbiquitousItemIsUploadingKey", "NSURLUbiquitousItemDownloadingStatusKey"];
+  const keys = $(fields.map(field => $[field]));
   const out = [];
   for (const p of argv) {
     const url = $.NSURL.fileURLWithPath(p);
+    const values = url.resourceValuesForKeysError(keys, Ref());
+    if (values && !values.isNil()) {
+      out.push(ObjC.deepUnwrap(values));
+      continue;
+    }
+    // A failed combined read can still yield some values individually.
     const row = {};
-    for (const k of keys) {
+    for (const k of fields) {
       const v = Ref(); const e = Ref();
       row[k] = url.getResourceValueForKeyError(v, $[k], e) ? ObjC.deepUnwrap(v[0]) : null;
     }
@@ -69,6 +76,19 @@ function osa(script, args, exec) {
   return JSON.parse(String(out).trim());
 }
 
+function readUploadRows(paths, exec) {
+  try {
+    return osa(STATE_SCRIPT, paths, exec);
+  } catch (error) {
+    if (error.code !== "ETIMEDOUT" || paths.length === 1) throw error;
+    const middle = Math.floor(paths.length / 2);
+    return [
+      ...readUploadRows(paths.slice(0, middle), exec),
+      ...readUploadRows(paths.slice(middle), exec),
+    ];
+  }
+}
+
 /**
  * Upload state for each path, as a Map path -> state:
  *   { ubiquitous, uploaded, uploading, downloaded }
@@ -79,7 +99,7 @@ export function driveUploadState(paths, { exec = execFileSync } = {}) {
   const states = new Map();
   for (let i = 0; i < paths.length; i += BATCH) {
     const batch = paths.slice(i, i + BATCH);
-    const rows = osa(STATE_SCRIPT, batch, exec);
+    const rows = readUploadRows(batch, exec);
     batch.forEach((file, index) => {
       const row = rows[index] ?? {};
       states.set(file, {
