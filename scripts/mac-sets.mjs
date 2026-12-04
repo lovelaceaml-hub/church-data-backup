@@ -86,8 +86,7 @@ export const DESTINATIONS = {
 export const SENSITIVITIES = ["personal", "church", "mixed", "phi-work"];
 export const WORK_SENSITIVITIES = new Set(["mixed", "phi-work"]);
 
-const OM = "Projects/NEW OPTIMUMEDICINE";
-const OM_ARCHIVES = [`${OM}/Insurance Payment Archive`, `${OM}/HSMA Remit Project`, `${OM}/Reports Project/workbooks`];
+const OM = "Projects/new-optimumedicine";
 const OM_RCM = "OM - Revenue Cycle Management";
 const SHIELD = "Library/Application Support/Browser Shield";
 
@@ -129,7 +128,6 @@ const CATALOG = [
       "Projects/docs-scout/data/video-queue",
       "tools/church-announcements/state.json",
       "tools/church-announcements/pending.json",
-      "tools/church-announcements/pending.json.bak-*",
       "tools/church-announcements/forwarding.json",
       "tools/church-announcements/summary-state.json",
       "tools/church-announcements/posts",
@@ -140,33 +138,7 @@ const CATALOG = [
       ".waple-to-music/state.json",
       "Library/Application Support/wmc-pull/copied.json",
       "Library/Scripts",
-      "LV Zion App/Accounts and Sign-in Plan.md",
-      "Projects/logs",
     ],
-  }),
-  set({
-    name: "preaching-companion-db",
-    destination: "personal",
-    kind: "sqlite",
-    cadence: "nightly",
-    sensitivity: "church",
-    sqlite: { db: "Projects/.runtime/preaching-companion-pilot/data/private-pilot.sqlite" },
-  }),
-  set({
-    name: "personal-flow-db",
-    destination: "personal",
-    kind: "sqlite",
-    cadence: "nightly",
-    sensitivity: "personal",
-    sqlite: { db: ".personal-flow/personal-flow.db" },
-  }),
-  set({
-    name: "exhibition-panels",
-    destination: "personal",
-    kind: "tar",
-    cadence: "nightly",
-    sensitivity: "church",
-    sources: ["Projects/deliverables/exhibition-panels"],
   }),
   set({
     name: "browser-shield-db",
@@ -205,16 +177,11 @@ const CATALOG = [
       "Projects/preaching/data",
       "Projects/Finances",
       "Projects/personal-flow/.quality-parity-state",
-      "Projects/Archive/personal-appearance-guide/private",
-      "Projects/Archive/preaching-curriculum/curriculum/word-packets",
       "Projects/worship-duty-app/worship-duties-commercial-poster-v2.jpg",
-      "Projects/Archive/lv-zion-ecosystem/LV_Zion_Prototype_Preview.png",
-      "Backups/family-budget-legacy-archive",
       "Library/Application Support/LeftBar/config.json",
       ".zprofile",
       ".zshrc",
       ".gitconfig",
-      "skills-lock.json",
     ],
   }),
   set({
@@ -225,16 +192,7 @@ const CATALOG = [
     static: true,
     compress: true,
     sensitivity: "personal",
-    sources: ["Projects/mothers-love/docs/private", "Projects/Archive/worktree-snapshots-2026-09-30"],
-  }),
-  set({
-    name: "exhibition-panel-2",
-    destination: "personal",
-    kind: "tar",
-    cadence: "weekly",
-    static: true,
-    sensitivity: "church",
-    sources: ["Projects/deliverables/exhibition-panel-2-concept"],
+    sources: ["Projects/mothers-love/docs/private"],
   }),
   set({
     name: "code-not-on-github",
@@ -254,7 +212,6 @@ const CATALOG = [
         "Projects/worship-duty-app",
         "Projects/household-budget-dashboard",
         "Projects/preaching",
-        "Projects/.runtime/preaching-companion-pilot",
         "Projects/mothers-love-world",
       ],
     },
@@ -265,10 +222,7 @@ const CATALOG = [
     kind: "mirror",
     cadence: "weekly",
     sensitivity: "personal",
-    sources: ["Pictures/AI Images", "Movies/AI Videos", "Music/AI Audio", ".codex/generated_images"],
-    // Concept pictures of a work tool, named for it, so they fail this personal
-    // set's work check (red every night since they appeared). work-misc backs them up.
-    exclude: ["Pictures/AI Images/om-rcm-downloads-panel"],
+    sources: ["Pictures/AI Images", "Movies/AI Videos", "Music/AI Audio"],
     mirror: { settleHours: 24 },
   }),
   set({
@@ -313,8 +267,6 @@ const CATALOG = [
     placeholderAllowance: 4,
     exclude: [
       `${OM}/.git`,
-      `${OM}/Reference Documents/MP Cloud Help Center`,
-      ...OM_ARCHIVES,
     ],
   }),
   set({
@@ -325,11 +277,8 @@ const CATALOG = [
     sensitivity: "phi-work",
     // The work repo's own worktrees are captured too, including the Codex
     // worktree under .codex/worktrees that holds edits found nowhere else.
-    // The AI Project OS and Personal Flow repos joined on 2026-10-02: an
-    // unpushed AI OS guide and a Personal Flow worktree checklist mention
-    // OptimuMedicine work.
     git: {
-      repos: [OM_RCM, OM, "Projects", "Projects/ai-usage-dashboard", "Projects/Archive/AI_Project_Operating_System"],
+      repos: [OM_RCM, OM, "Projects", "Projects/ai-usage-dashboard"],
     },
   }),
   // Split out of om-git on 2026-11-03. Full history of all six repos no longer
@@ -344,6 +293,14 @@ const CATALOG = [
     git: {
       repos: ["Projects/personal-flow"],
     },
+  }),
+  set({
+    name: "personal-flow-db",
+    destination: "work",
+    kind: "sqlite",
+    cadence: "nightly",
+    sensitivity: "phi-work",
+    sqlite: { db: ".personal-flow/personal-flow.db" },
   }),
   set({
     name: "om-rcm-runs",
@@ -364,12 +321,10 @@ const CATALOG = [
     sources: [
       ".claude/projects/*/memory",
       ".claude/plans",
-      ".claude/scheduled-tasks/om-reporting-next-plan",
       ".codex/memories",
       ".codex/memories_v2",
       ".codex/plans",
       ".codex/config.toml",
-      ".codex/hooks.json",
       { gitDirty: "Projects" },
     ],
   }),
@@ -390,46 +345,6 @@ const CATALOG = [
     sqlite: { db: "Projects/ai-usage-dashboard/data/usage.db" },
   }),
   set({
-    name: "usage-archives",
-    destination: "work",
-    kind: "tar",
-    cadence: "weekly",
-    static: true,
-    compress: true,
-    // Deliberately raw: these are a corrupt copy and orphaned WAL files kept
-    // as evidence, so they are archived byte for byte, not snapshotted.
-    rawSqlite: true,
-    sensitivity: "mixed",
-    sources: [
-      "Projects/ai-usage-dashboard/data/usage.db.corrupt-*",
-      "Projects/ai-usage-dashboard/data/usage (*).db-wal",
-      "Projects/ai-usage-dashboard/data/usage (*).db-shm",
-    ],
-  }),
-  set({
-    name: "om-archives",
-    destination: "work",
-    kind: "tar",
-    cadence: "weekly",
-    static: true,
-    compress: true,
-    sensitivity: "phi-work",
-    sources: OM_ARCHIVES,
-  }),
-  set({
-    name: "om-history",
-    destination: "work",
-    kind: "tar",
-    cadence: "weekly",
-    static: true,
-    compress: true,
-    // Anthony: "do not view the old project". Read by the walker and tar
-    // only; nothing about it is ever printed except counts and bytes.
-    opaque: true,
-    sensitivity: "phi-work",
-    sources: ["Projects/OptimuMedicine"],
-  }),
-  set({
     name: "work-misc",
     destination: "work",
     kind: "tar",
@@ -437,22 +352,17 @@ const CATALOG = [
     compress: true,
     sensitivity: "mixed",
     sources: [
-      "Pictures/AI Images/om-rcm-downloads-panel",
       "Projects/personal-plaud/scripts/export_optimumedicine_notes.py",
       "Projects/personal-plaud/data/optimumedicine_scan.json",
       "Projects/personal-plaud/data/optimumedicine_scan.md",
       ".codex/.chatgpt-projects/g-p-6a7baaca6c6081918bf25b3b02c9d6ca",
-      "Projects/the-room/data",
       "Library/Application Support/Anthony",
-      "Automation/file-organizer",
       "Automation/fleet-status.json",
-      "Automation/fleet-ping-state.json",
       "Projects/personal-flow/bench",
       "Library/LaunchAgents",
       "Library/Application Support/LinkRouter",
       "Library/Application Support/PlaudTranscribe",
     ],
-    exclude: ["Projects/the-room/data/scratch", "Projects/the-room/data/launchd.log"],
   }),
   set({
     name: "ai-chat-history",

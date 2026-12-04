@@ -51,7 +51,7 @@ test("sets the Lane 0 critique found misrouted now go to work", () => {
   const work = (name) => SETS.find((set) => set.name === name)?.destination;
   assert.equal(work("ai-usage-db"), "work");
   assert.equal(work("codex-app-db"), "work");
-  assert.equal(work("usage-archives"), "work");
+  assert.equal(work("personal-flow-db"), "work");
   const personalSources = SETS.filter((set) => set.destination === "personal").flatMap((set) => [
     ...set.sources.map((source) => (typeof source === "string" ? source : `gitDirty:${source.gitDirty}`)),
     ...(set.sqlite ? [set.sqlite.db] : []),
@@ -214,21 +214,21 @@ test("the work-marker probe counts hits in personal text files and SQLite rows, 
 
   const clean = path.join(home, "clean.db");
   execFileSync("/usr/bin/sqlite3", [clean, "CREATE TABLE t(note TEXT); INSERT INTO t VALUES ('hello');"]);
-  const sqliteSet = { ...SETS.find((item) => item.name === "personal-flow-db"), sqlite: { db: "clean.db" } };
+  const sqliteSet = { ...SETS.find((item) => item.name === "browser-shield-db"), sqlite: { db: "clean.db" } };
   assert.equal((await probeWorkMarkers(sqliteSet, walkSet(sqliteSet, { home }), { home })).total, 0);
 });
 
 test("the dry run writes nothing, never touches the Keychain, prints no work paths, and exits 1 on missing sources", () => {
   const home = MAC_HOME;
-  writeFile(home, "Projects/NEW OPTIMUMEDICINE/Clients/Patient Example/notes.txt", "synthetic\n");
-  writeFile(home, "Projects/deliverables/exhibition-panels/panel-1.txt", "panel\n");
+  writeFile(home, "Projects/new-optimumedicine/Clients/Patient Example/notes.txt", "synthetic\n");
+  writeFile(home, "Projects/docs-scout/data/facts/fact-1.txt", "panel\n");
   const result = spawnSync(process.execPath, [path.join(SCRIPTS, "mac-backup.mjs"), "--dry-run", "--paths"], {
     env: { ...process.env, PATH: "/usr/bin:/bin", BACKUP_PASSPHRASE: "" },
     encoding: "utf8",
   });
   assert.equal(result.status, 1, "most synthetic sources are missing");
-  assert.match(result.stdout, /personal exhibition-panels/);
-  assert.match(result.stdout, /panel-1\.txt/, "personal paths are listed with --paths");
+  assert.match(result.stdout, /personal docs-scout-facts/);
+  assert.match(result.stdout, /fact-1\.txt/, "personal paths are listed with --paths");
   assert.doesNotMatch(result.stdout, /Patient Example|notes\.txt/, "work paths are never printed");
   assert.match(result.stdout, /om-workspace .* 1 files/);
   assert.equal(fs.existsSync(MAC_BACKUP_DIR), false, "nothing was written");
