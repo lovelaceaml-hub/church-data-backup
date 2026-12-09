@@ -421,10 +421,6 @@ export function isEnabled(set, env = process.env) {
   return ENABLED_ANSWERS.has(set.enabledBy) || extra.includes(set.enabledBy);
 }
 
-export function setByName(name) {
-  return SETS.find((item) => item.name === name);
-}
-
 /** The nearest existing ancestor, resolved through symlinks, plus the rest. */
 function realpathLoose(target) {
   const missing = [];

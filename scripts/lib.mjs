@@ -144,9 +144,6 @@ export function saveLedgerAtomic(ledgerPath = OFFSITE_LEDGER, newRows = {}) {
 }
 
 export const DEFAULT_VERIFY_SLICE = 12;
-export const VERIFY_SLICE = Number(
-  process.env.CHURCH_BACKUP_VERIFY_SLICE ?? DEFAULT_VERIFY_SLICE
-);
 
 export function canRotateBackups(offsite) {
   return Boolean(

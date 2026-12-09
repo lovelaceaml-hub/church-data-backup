@@ -14,7 +14,7 @@
  * Evicting that file (NSFileManager evictUbiquitousItemAtURL) dropped it to 0
  * local blocks and DownloadingStatus NotDownloaded; reading it back took 1.9 s
  * and returned the same SHA-256, so a read after eviction is a genuine read
- * from Google. The item id is kept only as optional extra evidence.
+ * from Google. The item id is not read at all.
  *
  * Everything goes through /usr/bin/osascript (JavaScript for Automation), one
  * call per batch of paths. Each helper takes an injectable `exec` so tests run
@@ -111,21 +111,6 @@ export function driveUploadState(paths, { exec = execFileSync } = {}) {
     });
   }
   return states;
-}
-
-/** Optional extra evidence only: the Drive item id, or "" when absent. */
-export function driveItemId(file, { exec = execFileSync } = {}) {
-  try {
-    return String(
-      exec("/usr/bin/xattr", ["-p", "com.google.drivefs.item-id#S", file], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        timeout: 30_000,
-      })
-    ).trim();
-  } catch {
-    return "";
-  }
 }
 
 /**
