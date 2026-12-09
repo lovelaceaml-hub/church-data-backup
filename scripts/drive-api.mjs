@@ -55,10 +55,6 @@ export function digests(buffer) {
   };
 }
 
-export function digestsOfFile(filePath) {
-  return digests(fs.readFileSync(filePath));
-}
-
 /** Exchange the refresh token for a one-hour access token. */
 export async function getAccessToken({ clientId, clientSecret, refreshToken, fetchImpl = fetch }) {
   if (!clientId || !clientSecret || !refreshToken) throw new DriveError("Drive credentials are not configured", { code: "drive_not_configured" });

@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 
-import { isoWeek, selectRetention } from "./lib.mjs";
+import { selectRetention } from "./lib.mjs";
 import { parseSnapshotName, snapshotGroupKey } from "./mac-snapshot.mjs";
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -149,6 +149,3 @@ export function heartbeatDetail(summary) {
   return parts.join(" · ").replace(/\//g, " of ");
 }
 
-export function weekOf(date) {
-  return isoWeek(date);
-}

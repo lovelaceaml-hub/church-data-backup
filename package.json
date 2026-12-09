@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Nightly backups of the church app databases (GitHub Actions in the cloud, Personal Plaud on the Mac) and of the data on Anthony's Mac, with rehearsed restores.",
+  "description": "Nightly backups of the church app databases (on the Mac today; a GitHub Actions cloud job is built and waiting for cutover) and of the data on Anthony's Mac, with rehearsed restores.",
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "test:receipt": "node --test test/receipt.test.mjs",
