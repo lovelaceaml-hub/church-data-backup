@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Nightly encrypted backup of the church app databases.
+ * Nightly backup of the church app databases (plain files since 2026-10-02).
  *
  *   node scripts/backup.mjs            # take the backup
  *   node scripts/backup.mjs --dry-run  # connect, count, write nothing
@@ -277,7 +277,7 @@ async function backupSupabase(date) {
 // ---------------------------------------------------------------------- SQLite
 
 async function backupSqlite(date) {
-  for (const { name, app, path: dbPath } of SQLITE_DBS) {
+  for (const { name, path: dbPath } of SQLITE_DBS) {
     if (!fs.existsSync(dbPath)) {
       record(name, "fail", `database file not found at ${dbPath}`);
       continue;
@@ -368,11 +368,11 @@ if (!DRY_RUN) {
     failures.push(`offsite: ${offsite.error}`);
     receiptStatus = "not emitted (offsite sync not verified)";
     console.log(`\n  !! Google Drive copy failed after ${offsite.attempts} attempts: ${offsite.error}`);
-    console.log("     Local encrypted backups were kept, and local rotation is paused until Drive catches up.");
-    console.log("     Backup receipt not emitted because the complete encrypted offsite sync did not finish.");
+    console.log("     Local backups were kept, and local rotation is paused until Drive catches up.");
+    console.log("     Backup receipt not emitted because the complete offsite sync did not finish.");
   } else {
     console.log(
-      `\n  ok  Google Drive verified ${offsite.total} encrypted file(s) (` +
+      `\n  ok  Google Drive verified ${offsite.total} file(s) (` +
         `${offsite.copied} copied, ` +
         `${offsite.verifiedByRead ?? 0} read this run, ` +
         `${offsite.verifiedByLedger ?? 0} verified by ledger, ` +
@@ -462,7 +462,7 @@ const detail = parts.join(" · ");
 
 console.log(`\n${failures.length ? "FAILED" : pending.length ? "OK (setup incomplete)" : "Complete"}: ${detail}`);
 if (pending.length && !failures.length) {
-  console.log("Nothing is wrong; two sources have not been connected yet. See docs/SETUP-GUIDE.md.");
+  console.log(`Nothing is wrong; ${pending.length} source(s) not connected yet. See docs/SETUP-GUIDE.md.`);
 }
 
 // ok reflects "is anything broken", not "is setup finished" — see record().
