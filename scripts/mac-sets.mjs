@@ -333,7 +333,7 @@ const CATALOG = [
     kind: "sqlite",
     cadence: "nightly",
     sensitivity: "mixed",
-    sqlite: { db: ".codex/sqlite/codex-dev.db" },
+    sqlite: { db: ".codex/sqlite/codex.db" }, // codex-dev.db stopped changing on 2026-10-30
   }),
   set({
     name: "ai-usage-db",
