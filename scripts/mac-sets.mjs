@@ -177,7 +177,6 @@ const CATALOG = [
       "Projects/preaching/data",
       "Projects/Finances",
       "Projects/personal-flow/.quality-parity-state",
-      "Projects/worship-duty-app/worship-duties-commercial-poster-v2.jpg",
       "Library/Application Support/LeftBar/config.json",
       ".zprofile",
       ".zshrc",
